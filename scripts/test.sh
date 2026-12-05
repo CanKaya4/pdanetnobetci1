@@ -9,11 +9,20 @@ find engine/src engine/test -name '*.java' -print0 | xargs -0 javac --release 8 
 java -cp build/engine-classes io.tethermax.engine.RelayDnsTest
 java -cp build/engine-classes io.tethermax.engine.DnsOverHttpsTest
 java -cp build/engine-classes io.tethermax.engine.RelayFaultTest
+java -cp build/engine-classes io.tethermax.engine.RelayLifecycleTest
 java -cp build/engine-classes io.tethermax.engine.GamingAssistTest
 java -cp build/engine-classes io.tethermax.engine.RelayGamingTest
+java -cp build/engine-classes io.tethermax.engine.PathProbeTest
+java -cp build/engine-classes io.tethermax.engine.PathHealthTest
+java -cp build/engine-classes io.tethermax.engine.UploadHealthTest
+java -cp build/engine-classes io.tethermax.engine.RelayUploadHealthTest
 export TETHERMAX_TEST_CLASSES="$PWD/build/engine-classes"
 javac --release 8 -Xlint:all,-options -Werror -d build/engine-classes android/src/io/tethermax/app/ServiceState.java android/test/io/tethermax/app/ServiceStateTest.java
 java -cp build/engine-classes io.tethermax.app.ServiceStateTest
+javac --release 8 -Xlint:all,-options -Werror -d build/engine-classes android/src/io/tethermax/app/SmartLinkPolicy.java android/test/io/tethermax/app/SmartLinkPolicyTest.java
+java -cp build/engine-classes io.tethermax.app.SmartLinkPolicyTest
+javac --release 8 -Xlint:all,-options -Werror -d build/engine-classes android/src/io/tethermax/app/PositionFeedback.java android/test/io/tethermax/app/PositionFeedbackTest.java
+java -cp build/engine-classes io.tethermax.app.PositionFeedbackTest
 javac --release 8 -Xlint:all,-options -Werror -d build/engine-classes android/src/io/tethermax/app/HostLease.java android/src/io/tethermax/app/PositionQuality.java android/test/io/tethermax/app/HostLeaseTest.java android/test/io/tethermax/app/PositionQualityTest.java
 java -cp build/engine-classes io.tethermax.app.HostLeaseTest
 java -cp build/engine-classes io.tethermax.app.PositionQualityTest

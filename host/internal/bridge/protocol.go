@@ -58,8 +58,11 @@ func (t Transport) dialContext(ctx context.Context, mode byte, host string, port
 	if err := t.Validate(); err != nil {
 		return nil, err
 	}
-	if (mode != 1 && mode != 2 && mode != 3) || len(host) < 1 || len(host) > 253 || port == 0 {
+	if (mode != 1 && mode != 2 && mode != 3 && mode != 4) || len(host) < 1 || len(host) > 253 || port == 0 {
 		return nil, errors.New("invalid target")
+	}
+	if mode == 4 && (port != 53 || (host != "1.1.1.1" && host != "8.8.8.8")) {
+		return nil, errors.New("invalid path probe reflector")
 	}
 	for _, c := range host {
 		if !strings.ContainsRune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.:%_-", c) {

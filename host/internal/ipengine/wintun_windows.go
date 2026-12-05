@@ -206,6 +206,11 @@ func (d *WintunDevice) WritePacket(ctx context.Context, b []byte) error {
 	}
 	ptr, _, err := d.allocate.Call(d.session, uintptr(len(b)))
 	if ptr == 0 {
+		// Wintun documents BUFFER_OVERFLOW as a full send ring, not a dead
+		// adapter. Keep the session alive and account for this packet loss.
+		if errors.Is(err, windows.ERROR_BUFFER_OVERFLOW) {
+			return ErrPacketDropped
+		}
 		return err
 	}
 	var written uintptr

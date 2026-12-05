@@ -1,15 +1,55 @@
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
-using System.Windows.Data;
-using System.Windows.Media;
-using System.Windows.Shapes;
+using System.Windows.Input;
 namespace TetherMax;
-internal static class NativeNavigation {
- public static void Apply(TabControl navigation){
-  string[] labels=["Genel Bakış","Bağlantı","Oyun","Cihazlar","Analiz","Hotspot","Ayarlar","Tanılama"];
-  string[] icons=["M3,11 L12,3 21,11 M5,10 L5,21 10,21 10,15 14,15 14,21 19,21 19,10","M3,7 L20,7 M16,3 L20,7 16,11 M21,17 L4,17 M8,13 L4,17 8,21","M7,7 C2,7 0,20 4,20 L9,16 15,16 20,20 C24,20 22,7 17,7 Z M5,11 L11,11 M8,8 L8,14 M16,11 L16,11.2 M19,13 L19,13.2","M6,2 L18,2 18,22 6,22 Z M10,19 L14,19","M4,20 L4,13 8,13 8,20 Z M10,20 L10,8 14,8 14,20 Z M16,20 L16,3 20,3 20,20 Z","M2,9 C7,3 17,3 22,9 M5,13 C9,9 15,9 19,13 M9,17 C11,15 13,15 15,17 M12,20 L12,20.2","M12,7 A5,5 0 1 1 11.99,7 M12,1 L12,4 M12,20 L12,23 M1,12 L4,12 M20,12 L23,12 M4,4 L6,6 M18,18 L20,20 M4,20 L6,18 M18,6 L20,4","M5,3 L19,3 19,22 5,22 Z M9,1 L15,1 15,5 9,5 Z M8,10 L16,10 M8,14 L16,14 M8,18 L13,18"];
-  for(int i=0;i<Math.Min(labels.Length,navigation.Items.Count);i++)if(navigation.Items[i] is TabItem item){
-   var row=new StackPanel{Orientation=Orientation.Horizontal};var icon=new Path{Data=Geometry.Parse(icons[i]),Width=18,Height=18,Stretch=Stretch.Uniform,StrokeThickness=1.5,StrokeStartLineCap=PenLineCap.Round,StrokeEndLineCap=PenLineCap.Round,Margin=new Thickness(0,0,12,0)};icon.SetBinding(Shape.StrokeProperty,new Binding("Foreground"){Source=item});var title=new TextBlock{Text=labels[i],VerticalAlignment=VerticalAlignment.Center,FontSize=13};title.SetBinding(TextBlock.ForegroundProperty,new Binding("Foreground"){Source=item});row.Children.Add(icon);row.Children.Add(title);item.Header=row;System.Windows.Automation.AutomationProperties.SetName(item,labels[i]);
+
+// Stable route IDs preserve tray links and connection flows. The presentation
+// groups those routes into four workspaces, with preferences outside the tabs.
+internal sealed class NativeNavigation {
+ internal static readonly int[] PrimaryRoutes=[0,2,3,4];
+ internal static readonly string[] PrimaryLabels=["Bağlantı","Performans","Cihazlar","Analiz"];
+ readonly TabControl pages;
+ readonly List<RadioButton> primary=[];
+ readonly Panel secondary;
+ readonly Button back,preferences;
+ readonly TextBlock title,subtitle;
+ readonly Stack<int> history=[];
+ bool syncing,goingBack;
+ int current;
+ internal static int Group(int route)=>route switch{0 or 1=>0,2=>1,3 or 5=>2,4=>3,_=>-1};
+ internal NativeNavigation(TabControl pages,Panel tabs,Panel secondary,Button back,Button preferences,TextBlock title,TextBlock subtitle){
+  this.pages=pages;this.secondary=secondary;this.back=back;this.preferences=preferences;this.title=title;this.subtitle=subtitle;
+  for(int i=0;i<PrimaryRoutes.Length;i++){
+   int route=PrimaryRoutes[i];var item=new RadioButton{Content=PrimaryLabels[i],GroupName="Workspaces",Style=(Style)Application.Current.FindResource("WorkspaceTab"),Tag=route};
+   AutomationProperties.SetName(item,PrimaryLabels[i]);item.Checked+=(_,_)=>{if(!syncing)Select(route);};tabs.Children.Add(item);primary.Add(item);
   }
+  back.Click+=(_,_)=>Back();preferences.Click+=(_,_)=>Select(6);
+  pages.SelectionChanged+=(_,e)=>{if(e.Source!=pages)return;if(!goingBack&&pages.SelectedIndex!=current){history.Push(current);if(history.Count>32){var recent=history.Take(16).Reverse().ToArray();history.Clear();foreach(int route in recent)history.Push(route);}}current=pages.SelectedIndex;Refresh();};
+  Refresh();
+ }
+ internal void Select(int route)=>pages.SelectedIndex=Math.Clamp(route,0,pages.Items.Count-1);
+ internal void Back(){if(history.Count==0){Select(0);return;}goingBack=true;try{Select(history.Pop());}finally{goingBack=false;}}
+ internal bool HandleKey(KeyEventArgs e){
+  if(Keyboard.Modifiers==ModifierKeys.Control){int index=e.Key switch{Key.D1=>0,Key.D2=>1,Key.D3=>2,Key.D4=>3,_=>-1};if(index>=0){Select(PrimaryRoutes[index]);return true;}if(e.Key==Key.OemComma){Select(6);return true;}}
+  if(Keyboard.Modifiers==ModifierKeys.Alt&&e.SystemKey==Key.Left){Back();return true;}return false;
+ }
+ void Refresh(){
+  int route=pages.SelectedIndex,group=Group(route);syncing=true;
+  try{for(int i=0;i<primary.Count;i++)primary[i].IsChecked=i==group;}finally{syncing=false;}
+  preferences.Foreground=route is 6 or 7?UiTheme.Accent:UiTheme.Muted;
+  back.IsEnabled=history.Count>0||route!=0;back.Visibility=back.IsEnabled?Visibility.Visible:Visibility.Collapsed;
+  string[] titles=["Bağlantı","Bağlantı ayrıntıları","Performans","Cihazlar","Analiz","Wi-Fi paylaşımı","Ayarlar","Tanılama"];
+  string[] copy=["Mobil internetin. Kendi kontrolünde.","Bağlantı sürecini adım adım izle.","Kullanımına uygun dengeyi bul.","Telefonun ve paylaştığın bağlantılar.","Kullanımını ve bağlantının davranışını gör.","USB bağlantını diğer cihazlarla paylaş.","TetherMax'i kendine göre düzenle.","Bağlantıyı incele ve sorunları araştır."];
+  title.Text=titles[route];subtitle.Text=copy[route];secondary.Children.Clear();
+  (int Route,string Label)[] sections=group switch{0=>[(0,"Genel"),(1,"Ayrıntılar")],2=>[(3,"Telefon"),(5,"Wi-Fi paylaşımı")],_=>route is 6 or 7?[(6,"Genel"),(7,"Tanılama")]:[]};
+  foreach(var section in sections){var item=new RadioButton{Content=section.Label,GroupName="Sections",Style=(Style)Application.Current.FindResource("SectionTab"),IsChecked=section.Route==route};int target=section.Route;item.Checked+=(_,_)=>Select(target);AutomationProperties.SetName(item,section.Label);secondary.Children.Add(item);}
+  secondary.Visibility=sections.Length==0?Visibility.Collapsed:Visibility.Visible;
+ }
+ internal void VerifyOffline(){
+  for(int i=0;i<primary.Count;i++){primary[i].IsChecked=true;if(pages.SelectedIndex!=PrimaryRoutes[i])throw new InvalidOperationException("Primary workspace did not open");}
+  Select(5);if(primary[2].IsChecked!=true)throw new InvalidOperationException("Sharing must belong to Devices");
+  Select(7);if(secondary.Children.Count!=2||primary.Any(p=>p.IsChecked==true))throw new InvalidOperationException("Preferences must have their own secondary navigation");
+  Select(3);Select(6);Back();if(pages.SelectedIndex!=3)throw new InvalidOperationException("Back must return to the source workspace");Select(0);
  }
 }

@@ -23,12 +23,13 @@ internal sealed class SystemNetwork: IAsyncDisposable
     Task? heartbeat,read;
     readonly object disposeGate=new();Task? disposal;
     Guid adapterGuid;
-    volatile bool receivedStop;
+    volatile bool receivedStop,stoppingWrites;
     bool active; public bool Active {get=>Volatile.Read(ref active);private set=>Volatile.Write(ref active,value);}
     public string? SessionFolder {get;private set;}
     public sealed record HotspotClient([property:System.Text.Json.Serialization.JsonPropertyName("mac")]string Mac,[property:System.Text.Json.Serialization.JsonPropertyName("names")]string[] Names);
     public HotspotClient[] SharingClients {get;private set;}=Array.Empty<HotspotClient>();
     public string? SharingClientsError {get;private set;}
+    public bool? SharingConfigured {get;private set;}
     public string SharingStatus {get;private set;}="Windows paylaşımı etkin değil.";
     public SystemNetwork()
     {
@@ -54,7 +55,7 @@ internal sealed class SystemNetwork: IAsyncDisposable
         var writer=new StreamWriter(pipe,new UTF8Encoding(false),4096,true){AutoFlush=true,NewLine="\n"};
         await writer.WriteLineAsync(JsonSerializer.Serialize(new{Transport=transport,Token=token,MaxSeconds=maxSeconds,MaxPayloadBytes=maxSeconds==0?0L:1048576L,Profile=settings?.Mode??"auto",UploadMbps=settings?.UploadMbps??0,DownloadMbps=settings?.DownloadMbps??0,Adaptive=settings?.Adaptive??false,DnsProfile=settings?.DnsProfile??"adguard",Focus=settings?.Focus}));token="";
         commands=writer;
-        heartbeat=Task.Run(async()=>{try{while(!stop.IsCancellationRequested){await Command("heartbeat");await Task.Delay(1000,stop.Token);}}catch(OperationCanceledException)when(stop.IsCancellationRequested){}catch(Exception error){Diagnostics.Record("ipc-heartbeat",error);pipe.Dispose();}});
+        heartbeat=Task.Run(async()=>{try{while(!stop.IsCancellationRequested&&!stoppingWrites&&!receivedStop){await Command("heartbeat");await Task.Delay(1000,stop.Token);}}catch(OperationCanceledException)when(stop.IsCancellationRequested){}catch(Exception error){if(!stoppingWrites&&!receivedStop&&!stop.IsCancellationRequested){Diagnostics.Record("ipc-heartbeat",error);pipe.Dispose();}}});
         read=Task.Run(()=>ReadReports(report));
     }
     async Task ReadReports(Action<string> report) {
@@ -65,24 +66,25 @@ internal sealed class SystemNetwork: IAsyncDisposable
                 using(document)try {
                     var item=document!.RootElement;string type=item.GetProperty("type").GetString()!;
                     if(type=="network-active"){Active=false;adapterGuid=item.GetProperty("guid").GetGuid();SessionFolder=item.GetProperty("session").GetString();}
-                    if(type=="windows-connectivity")Active=TunnelHealth.Healthy(item.GetProperty("result"),adapterGuid);
+                    if(type=="windows-connectivity")Active=!stoppingWrites&&TunnelHealth.Healthy(item.GetProperty("result"),adapterGuid);
                     if(type=="sharing-state") {
+                        SharingConfigured=item.GetProperty("configured").GetBoolean();
                         SharingClients=item.TryGetProperty("clients",out var clients)?clients.Deserialize<HotspotClient[]>()??Array.Empty<HotspotClient>():Array.Empty<HotspotClient>();
                         SharingClientsError=item.TryGetProperty("clientsError",out var error)?error.GetString():null;
                         SharingStatus=item.GetProperty("configured").GetBoolean()?"Windows ICS kaynağı: TetherMax · TV testi gerekli":"Windows paylaşımı etkin değil.";
                     }
-                    if(type=="sharing-error")SharingStatus="Paylaşım güvenlik hatası: "+item.GetProperty("message").GetString();
+                    if(type=="sharing-error"){SharingConfigured=false;SharingStatus="Paylaşım güvenlik hatası: "+item.GetProperty("message").GetString();}
                     if(type=="network-stopped"){receivedStop=true;Active=false;SharingStatus="TetherMax bağlantısı kapalı; kurtarma sonucunu denetleyin.";}
                     report(line);
                 }catch(Exception error)when(error is JsonException or InvalidOperationException or FormatException or KeyNotFoundException){Diagnostics.Record("ipc-sample",error);}
             }
-        }catch(Exception error){if(!stop.IsCancellationRequested)Diagnostics.Record("ipc-read",error);}
-        finally{Active=false;if(!stop.IsCancellationRequested&&!receivedStop)try{report(JsonSerializer.Serialize(new{type="network-channel-closed"}));}catch(Exception error){Diagnostics.Record("ipc-close-report",error);}}
+        }catch(Exception error){if(!stop.IsCancellationRequested&&!stoppingWrites&&!receivedStop)Diagnostics.Record("ipc-read",error);}
+        finally{Active=false;if(!stop.IsCancellationRequested&&!stoppingWrites&&!receivedStop)try{report(JsonSerializer.Serialize(new{type="network-channel-closed"}));}catch(Exception error){Diagnostics.Record("ipc-close-report",error);}}
     }
     public ValueTask DisposeAsync() {lock(disposeGate){if(disposal==null||disposal.IsFaulted)disposal=DisposeCore();return new ValueTask(disposal);}}
     async Task DisposeCore()
     {
-        Active=false;
+        stoppingWrites=true;Active=false;
         try {
             // Keep the report reader alive until rollback completes.
             // Closing IPC remains the fallback for a failed graceful stop.
@@ -99,7 +101,9 @@ internal sealed class SystemNetwork: IAsyncDisposable
             stop.Cancel();pipe.Dispose();
             if(heartbeat!=null)await heartbeat;if(read!=null)await read;
         }
-        try{commands?.Dispose();}catch(Exception error)when(error is IOException or ObjectDisposedException){Diagnostics.Record("ipc-writer-close",error);}
+        // The channel is deliberately closed above to unblock the report reader.
+        // StreamWriter.Dispose may flush that closed pipe; this is normal shutdown.
+        try{commands?.Dispose();}catch(Exception error)when(error is IOException or ObjectDisposedException){}
         guardian?.Dispose();stop.Dispose();
     }
 }

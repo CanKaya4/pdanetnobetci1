@@ -81,6 +81,7 @@ type PacketQueue struct {
 	pending                   atomic.Int64
 	m                         *Manager
 	down                      bool
+	unpaced                   bool
 	mu                        sync.Mutex
 	hosts                     map[uint32]*packetHost
 	virtual                   float64
@@ -93,7 +94,18 @@ type PacketQueue struct {
 }
 
 func (m *Manager) PacketQueue(down bool) *PacketQueue {
-	q := &PacketQueue{m: m, down: down, hosts: map[uint32]*packetHost{}, wake: make(chan struct{}, 1), stop: make(chan struct{}), refill: time.Now()}
+	return m.packetQueue(down, false)
+}
+
+// DownloadEgress keeps packet fairness and CoDel on the way to Wintun.
+// The shared download rate is already enforced on relay payloads, before
+// they enter the split TCP/IP stack; pacing here would shape them twice.
+func (m *Manager) DownloadEgress() *PacketQueue {
+	return m.packetQueue(true, true)
+}
+
+func (m *Manager) packetQueue(down, unpaced bool) *PacketQueue {
+	q := &PacketQueue{m: m, down: down, unpaced: unpaced, hosts: map[uint32]*packetHost{}, wake: make(chan struct{}, 1), stop: make(chan struct{}), refill: time.Now()}
 	m.mu.Lock()
 	m.packetQueues = append(m.packetQueues, q)
 	m.mu.Unlock()
@@ -132,7 +144,7 @@ func packetIdentity(b []byte, down bool) (uint32, string, Class, bool) {
 	class := Bulk
 	if !fragmented && len(b) >= ihl+4 {
 		ports = b[ihl : ihl+4]
-		if b[9] == 17 && len(b) <= 512 {
+		if b[9] == 17 && len(b) <= ihl+8+1200 {
 			class = Interactive
 		}
 		if b[9] == 6 && len(b) >= ihl+20 {
@@ -288,8 +300,12 @@ func (q *PacketQueue) selectFlow() (*packetHost, *packetFlow, time.Duration) {
 	return host, flow, wait
 }
 func (q *PacketQueue) Read(ctx context.Context) ([]byte, error) {
-	timer := time.NewTimer(time.Hour)
-	defer timer.Stop()
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -301,7 +317,10 @@ func (q *PacketQueue) Read(ctx context.Context) ([]byte, error) {
 		}
 		q.mu.Lock()
 		now := time.Now()
-		bgRate := q.m.backgroundRate(q.down)
+		bgRate := 0.0
+		if !q.unpaced {
+			bgRate = q.m.backgroundRate(q.down)
+		}
 		if bgRate != q.bgRate {
 			if q.bgRate == 0 {
 				q.bgBurst = 4096
@@ -319,6 +338,9 @@ func (q *PacketQueue) Read(ctx context.Context) ([]byte, error) {
 			now := time.Now()
 			p := f.packets[0]
 			rate, weight, _ := q.m.policy(q.down, p.class)
+			if q.unpaced {
+				rate = 0
+			}
 			// One millisecond burst amortises OS timer resolution at high throughput;
 			// unused idle credit is bounded, never accumulated for a large later burst.
 			burst := math.Max(float64(len(p.data)), math.Max(3000, math.Min(65536, rate*.001)))
@@ -350,8 +372,10 @@ func (q *PacketQueue) Read(ctx context.Context) ([]byte, error) {
 				if rate > 0 {
 					q.tokens -= float64(len(p.data))
 				}
-				if p.class == Background && q.bgRate > 0 {
-					q.bgTokens -= float64(len(p.data))
+				if p.class == Background {
+					if q.bgRate > 0 {
+						q.bgTokens -= float64(len(p.data))
+					}
 					q.m.focus.backgroundPackets.Add(1)
 				}
 				if p.class == Game {
@@ -368,7 +392,12 @@ func (q *PacketQueue) Read(ctx context.Context) ([]byte, error) {
 			}
 		}
 		q.mu.Unlock()
-		timer.Reset(max(wait, time.Microsecond))
+		wait = max(wait, time.Microsecond)
+		if timer == nil {
+			timer = time.NewTimer(wait)
+		} else {
+			timer.Reset(wait)
+		}
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()

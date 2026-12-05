@@ -27,7 +27,7 @@ public static class Program
                     using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(15));string line=await input.ReadLineAsync(deadline.Token)??throw new IOException("Hotspot request missing");
                     if(line.Length>2048)throw new IOException("Hotspot request too large");var request=JsonSerializer.Deserialize<NativeMobileHotspot.Request>(line)??throw new IOException("Invalid hotspot request");line="";
                     var j=new Journal(args[1]);using var lease=j.Lock(TimeSpan.FromSeconds(55));var p=j.Read();
-                    var adapter=NativeMobileHotspot.Start(j,p,request,new NativeBackend(j));await output.WriteLineAsync(JsonSerializer.Serialize(new{adapter}));
+                    var hotspot=NativeMobileHotspot.Start(j,p,request,new NativeBackend(j));await output.WriteLineAsync(JsonSerializer.Serialize(new{adapter=hotspot.Adapter,band=hotspot.Band}));
                 }catch(Exception e){await output.WriteLineAsync(JsonSerializer.Serialize(new{error=e.Message}));return 1;}return 0;
             }
             if((args.Length==4&&args[0]=="share"&&args[3]=="--approve-windows-sharing")||(args.Length==3&&args[0]=="unshare"&&args[2]=="--approve-windows-sharing")){
@@ -106,11 +106,17 @@ public static class Program
         var stderr=worker.StandardError.ReadToEndAsync();
         worker.StandardInput.NewLine="\n";await worker.StandardInput.WriteLineAsync(request.Token);await worker.StandardInput.FlushAsync();
         int maxSeconds=request.MaxSeconds;request=request with{Token=""};
+        int stopRecorded=0;
+        void RecordStop(string reason,Exception? error=null) {
+            if(Interlocked.CompareExchange(ref stopRecorded,1,0)!=0)return;
+            try{string detail=error?.Message??"";if(bearer.Length>0)detail=detail.Replace(bearer,"[redacted]",StringComparison.Ordinal);
+                journal.WriteNew("stop-trigger.json",JsonSerializer.Serialize(new{observedAt=DateTimeOffset.UtcNow,reason,error=detail}));}catch{}
+        }
         // Heartbeats to the native worker and supervisor lease continue while
         // startup/configuration is in progress. They never carry the bearer.
         using var inputLock=new SemaphoreSlim(1);
         async Task WorkerInput(byte[] frame){await inputLock.WaitAsync(lifetime.Token);try{await worker.StandardInput.BaseStream.WriteAsync(frame,lifetime.Token);await worker.StandardInput.BaseStream.FlushAsync(lifetime.Token);}finally{inputLock.Release();}}
-        Task pulse=Task.Run(async()=>{try{while(!lifetime.IsCancellationRequested){journal.Pulse();await WorkerInput(new byte[]{0});await Task.Delay(1000,lifetime.Token);}}catch{lifetime.Cancel();}});
+        Task pulse=Task.Run(async()=>{try{while(!lifetime.IsCancellationRequested){journal.Pulse();await WorkerInput(new byte[]{0});await Task.Delay(1000,lifetime.Token);}}catch(OperationCanceledException) when(lifetime.IsCancellationRequested){}catch(Exception e){RecordStop("worker-heartbeat-failed",e);lifetime.Cancel();}});
         Plan? plan=null;Process? watcher=null;Task? telemetry=null,sharingMonitor=null;
         using var sharingStop=CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
         JsonElement? lastCounters=null; Task? connectivity=null; using var connectivityStop=CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
@@ -141,23 +147,38 @@ public static class Program
                 if(journal.ReadPublished("watcher-ready")!=watcher.Id.ToString())throw new IOException("Recovery acknowledgement mismatch");
             });
             journal.WriteNew("measurement.json",JsonSerializer.Serialize(new{startedAt=DateTimeOffset.UtcNow,request.MaxPayloadBytes,MaxSeconds=maxSeconds,adapter=name,guid,operatorAccounting="not-measured",standardAndroidTethering="not-observed"}));
-            telemetry=Task.Run(async()=>{try{using var log=new StreamWriter(new FileStream(journal.PathFor("host-counters.jsonl"),FileMode.CreateNew,FileAccess.Write,FileShare.Read)){AutoFlush=true};while(await worker.StandardOutput.ReadLineAsync() is string data){using var item=JsonDocument.Parse(data);if(item.RootElement.TryGetProperty("type",out var sampleType)&&sampleType.GetString() is "ip-counters" or "ip-counters-final")lastCounters=item.RootElement.Clone();await log.WriteLineAsync(JsonSerializer.Serialize(new{observedAt=DateTimeOffset.UtcNow,payload=item.RootElement.Clone()}));try{await Send(new{type="ip-counters",payload=item.RootElement.Clone()});}catch{}}}catch{lifetime.Cancel();}});
+            telemetry=Task.Run(async()=>{try{using var log=new StreamWriter(new FileStream(journal.PathFor("host-counters.jsonl"),FileMode.CreateNew,FileAccess.Write,FileShare.Read)){AutoFlush=true};while(await worker.StandardOutput.ReadLineAsync() is string data){using var item=JsonDocument.Parse(data);if(item.RootElement.TryGetProperty("type",out var sampleType)&&sampleType.GetString() is "ip-counters" or "ip-counters-final")lastCounters=item.RootElement.Clone();await log.WriteLineAsync(JsonSerializer.Serialize(new{observedAt=DateTimeOffset.UtcNow,payload=item.RootElement.Clone()}));try{await Send(new{type="ip-counters",payload=item.RootElement.Clone()});}catch{}}}catch(Exception e){RecordStop("worker-telemetry-failed",e);lifetime.Cancel();}});
             await Send(new{type="network-active",adapter=name,guid,session=journal.Folder,scope="system-wide IPv4; non-loopback IPv6 blocked; not carrier certification"});
-            sharingMonitor=Task.Run(async()=>{try{while(!sharingStop.IsCancellationRequested){await Task.Delay(5000,sharingStop.Token);try{await Send(OwnedSharing.Observe(journal,plan));}catch(IOException e) when((e.HResult&0xffff)==32||(e.HResult&0xffff)==33){/* Sharing helper or recovery owns the lock. */}}}catch(OperationCanceledException){}catch(Exception e){try{await Send(new{type="sharing-error",message=e.Message});}catch{}lifetime.Cancel();}});
-            connectivity=Task.Run(async()=>{try{string result=await ConnectivityRetry.Run(ct=>ConnectivityChecks.Run(guid,ct),guid,connectivityStop.Token);connectivityStop.Token.ThrowIfCancellationRequested();journal.WriteNew("windows-connectivity.json",result);await Send(new{type="windows-connectivity",result=JsonSerializer.Deserialize<JsonElement>(result)});}catch(OperationCanceledException) when(connectivityStop.IsCancellationRequested){}catch(Exception e){try{journal.WriteNew("windows-connectivity-error.txt",e.Message);await Send(new{type="network-error",message="Tunnel connectivity verification failed"});}catch{}lifetime.Cancel();}});
-            Task heartbeat=Task.Run(async()=>{try{while(!lifetime.IsCancellationRequested){using var timeout=CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);timeout.CancelAfter(TimeSpan.FromSeconds(5));string? command=await reader.ReadLineAsync(timeout.Token);if(command=="heartbeat")continue;if(command=="stop")break;if(command==null||command.Length>4096)break;
+            sharingMonitor=Task.Run(async()=>{try{while(!sharingStop.IsCancellationRequested){await Task.Delay(5000,sharingStop.Token);try{await Send(OwnedSharing.Observe(journal,plan));}catch(IOException e) when((e.HResult&0xffff)==32||(e.HResult&0xffff)==33){/* Sharing helper or recovery owns the lock. */}}}catch(OperationCanceledException){}catch(Exception e){RecordStop("sharing-monitor-failed",e);try{journal.WriteNew("sharing-monitor-error.txt",e.ToString());await Send(new{type="sharing-error",message=e.Message});}catch{}lifetime.Cancel();}});
+            connectivity=Task.Run(async()=>{try{string result=await ConnectivityRetry.Run(ct=>ConnectivityChecks.Run(guid,ct),guid,connectivityStop.Token);connectivityStop.Token.ThrowIfCancellationRequested();journal.WriteNew("windows-connectivity.json",result);await Send(new{type="windows-connectivity",result=JsonSerializer.Deserialize<JsonElement>(result)});}catch(OperationCanceledException) when(connectivityStop.IsCancellationRequested){}catch(Exception e){RecordStop("connectivity-verification-failed",e);try{journal.WriteNew("windows-connectivity-error.txt",e.Message);await Send(new{type="network-error",message="Tunnel connectivity verification failed"});}catch{}lifetime.Cancel();}});
+            Task heartbeat=Task.Run(async()=>{
+                try{while(!lifetime.IsCancellationRequested){
+                    using var timeout=CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+                    timeout.CancelAfter(TimeSpan.FromSeconds(5));
+                    string? command=await reader.ReadLineAsync(timeout.Token);
+                    if(command=="heartbeat")continue;
+                    if(command=="stop"){RecordStop("user-requested-stop");break;}
+                    if(command==null){RecordStop("desktop-channel-closed");break;}
+                    if(command.Length>4096)throw new IOException("Desktop command too large");
                     using var change=JsonDocument.Parse(command);var value=change.RootElement;
-                    if(value.GetProperty("type").GetString()!="traffic-settings")break;
-                    var settings=value.GetProperty("settings").Deserialize<LiveTrafficSettings>()??throw new IOException("Settings missing");await WorkerInput(settings.Frame());}}catch{}finally{lifetime.Cancel();}});
+                    if(value.GetProperty("type").GetString()!="traffic-settings")throw new IOException("Unexpected desktop command");
+                    var settings=value.GetProperty("settings").Deserialize<LiveTrafficSettings>()??throw new IOException("Settings missing");
+                    await WorkerInput(settings.Frame());
+                }}catch(OperationCanceledException e) when(!lifetime.IsCancellationRequested){RecordStop("desktop-heartbeat-timeout",e);}
+                catch(Exception e){if(!lifetime.IsCancellationRequested)RecordStop("desktop-channel-failed",e);}
+                finally{lifetime.Cancel();}
+            });
             var uptime=Stopwatch.StartNew();
             while(!lifetime.IsCancellationRequested&&!worker.HasExited&&watcher is {HasExited:false}&&(maxSeconds==0||uptime.Elapsed<TimeSpan.FromSeconds(maxSeconds)))await Task.Delay(100,lifetime.Token);
+            if(worker.HasExited)RecordStop("worker-exited");
+            else if(watcher?.HasExited==true)RecordStop("watcher-exited");
+            else if(maxSeconds>0&&uptime.Elapsed>=TimeSpan.FromSeconds(maxSeconds))RecordStop("diagnostic-time-limit");
         }catch(OperationCanceledException) when(lifetime.IsCancellationRequested){}
-        catch(Exception e){try{journal.WriteNew("activation-error.txt",e.ToString());}catch{}try{await Send(new{type="network-error",message=e.Message});}catch{}}
+        catch(Exception e){RecordStop("controller-error",e);try{journal.WriteNew("activation-error.txt",e.ToString());}catch{}try{await Send(new{type="network-error",message=e.Message});}catch{}}
         finally {
             sharingStop.Cancel();if(sharingMonitor!=null)await sharingMonitor;
             connectivityStop.Cancel();if(connectivity!=null)await connectivity;
             try{journal.WriteNew("android-after.json",await CellularStatus(engine,request.Transport,bearer));}catch(Exception e){try{journal.WriteNew("android-after-error.txt",e.Message);}catch{}}
-            bearer="";
             // Keep worker heartbeat alive until routes/DNS are removed. If the
             // worker already died, recovery still removes NRPT and persistent WFP.
             bool recovered=false;
@@ -167,6 +188,14 @@ public static class Program
             } else {try{if(!worker.HasExited){worker.Kill();await worker.WaitForExitAsync();}recovered=true;}catch{}}
             lifetime.Cancel();try{worker.StandardInput.Close();}catch{}
             await pulse; if(telemetry!=null)await telemetry;
+            // Preserve the initiating worker error, rather than only secondary
+            // cleanup failures after its Wintun profile has disappeared.
+            if(worker.HasExited)try {
+                string detail=await stderr;
+                if(bearer.Length>0)detail=detail.Replace(bearer,"[redacted]",StringComparison.Ordinal);
+                journal.WriteNew("worker-exit.json",JsonSerializer.Serialize(new{observedAt=DateTimeOffset.UtcNow,exitCode=worker.ExitCode,error=detail.Length>8192?detail[^8192..]:detail}));
+            }catch{}
+            bearer="";
             try {
                 JsonElement? ReadJson(string name){if(!File.Exists(journal.PathFor(name)))return null;using var doc=JsonDocument.Parse(File.ReadAllText(journal.PathFor(name)));return doc.RootElement.Clone();}
                 await Send(new{type="network-report",endedAt=DateTimeOffset.UtcNow,recovered=recovered||journal.Completed,session=journal.Folder,

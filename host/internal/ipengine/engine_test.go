@@ -270,6 +270,63 @@ func TestIPStackJavaTCPUDP(t *testing.T) {
 		}
 		wg.Wait()
 	})
+	t.Run("CappedDownloadLeavesRoomForInteractiveUDP", func(t *testing.T) {
+		if err := policy.Configure(traffic.Settings{Mode: traffic.Gaming, DownloadMbps: 4}); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		defer cancel()
+		bulk, err := gonet.DialContextTCP(ctx, client, target(t, echo.Addr()), ipv4.ProtocolNumber)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer bulk.Close()
+		deadline, _ := ctx.Deadline()
+		bulk.SetDeadline(deadline)
+		dst := target(t, u.LocalAddr())
+		interactive, err := gonet.DialUDP(client, nil, &dst, ipv4.ProtocolNumber)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer interactive.Close()
+		interactive.SetDeadline(deadline)
+		payload := bytes.Repeat([]byte{0xac}, 512*1024)
+		sent := make(chan error, 1)
+		go func() {
+			_, err := bulk.Write(payload)
+			if err == nil {
+				err = bulk.CloseWrite()
+			}
+			sent <- err
+		}()
+		start := time.Now()
+		first := make([]byte, 4096)
+		if _, err := io.ReadFull(bulk, first); err != nil {
+			t.Fatal(err)
+		}
+		ping := []byte("interactive")
+		if _, err := interactive.Write(ping); err != nil {
+			t.Fatal(err)
+		}
+		pong := make([]byte, 64)
+		n, err := interactive.Read(pong)
+		if err != nil || !bytes.Equal(ping, pong[:n]) {
+			t.Fatalf("interactive datagram failed during paced bulk traffic: %v", err)
+		}
+		if time.Since(start) >= 900*time.Millisecond {
+			t.Fatal("interactive packet waited behind the bulk transfer")
+		}
+		rest, err := io.ReadAll(bulk)
+		if err != nil || !bytes.Equal(append(first, rest...), payload) {
+			t.Fatalf("paced payload failed: %d bytes, %v", len(rest), err)
+		}
+		if err := <-sent; err != nil {
+			t.Fatal(err)
+		}
+		if elapsed := time.Since(start); elapsed < 950*time.Millisecond {
+			t.Fatalf("512 KiB bypassed the 4 Mbps cap: %v", elapsed)
+		}
+	})
 	t.Run("InvalidIPv4Rejected", func(t *testing.T) {
 		if e.Inject(make([]byte, 20)) == nil {
 			t.Fatal("invalid packet accepted")

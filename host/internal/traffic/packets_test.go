@@ -183,13 +183,13 @@ func TestPacketLargerThanPacingBurstStillProgresses(t *testing.T) {
 		t.Fatal("valid large IP packet starved", err)
 	}
 }
-func TestAutomaticCapacityLearningAndUnlimitedIdle(t *testing.T) {
+func TestAutomaticCapacityLearningExpiresAfterIdleAndProfileSwitch(t *testing.T) {
 	m := manager(t, Settings{Mode: Gaming, Adaptive: true})
 	now := time.Now()
 	sample := func(delay time.Duration, bytes int) {
 		now = now.Add(time.Second)
 		m.addBytes(true, bytes)
-		m.Observe(now, delay, true)
+		measuredPaths(m, now, delay, true)
 	}
 	for range 5 {
 		sample(20*time.Millisecond, 0)
@@ -208,7 +208,19 @@ func TestAutomaticCapacityLearningAndUnlimitedIdle(t *testing.T) {
 		sample(20*time.Millisecond, 0)
 	}
 	if m.Snapshot().DownloadCeilingMbps != 0 {
-		t.Fatal("quiet link retained learned limit")
+		t.Fatal("idle retained an unnecessary learned limit")
+	}
+	if err := m.Configure(Settings{Mode: Streaming, Adaptive: true}); err != nil {
+		t.Fatal(err)
+	}
+	if m.Snapshot().DownloadCeilingMbps != 0 {
+		t.Fatal("profile switch revived an expired limit")
+	}
+	epoch := m.MeasurementEpoch()
+	m.ResetMeasurements()
+	m.ObserveCurrent(epoch, now.Add(time.Second), 100*time.Millisecond, true)
+	if snap := m.Snapshot(); snap.DownloadCeilingMbps != 0 || snap.ProbeSamples != 0 {
+		t.Fatal("old network measurement survived a handoff", snap)
 	}
 }
 
@@ -219,7 +231,7 @@ func TestCapacityCollapseUsesBacklogWithoutChangingIdleDirection(t *testing.T) {
 		now := time.Now()
 		for range 5 {
 			now = now.Add(time.Second)
-			m.Observe(now, 20*time.Millisecond, true)
+			measuredPaths(m, now, 20*time.Millisecond, true)
 		}
 		for range 16 {
 			q.Enqueue(packet(1, 100, 1500))
@@ -228,7 +240,7 @@ func TestCapacityCollapseUsesBacklogWithoutChangingIdleDirection(t *testing.T) {
 		for range 3 {
 			now = now.Add(time.Second)
 			m.addBytes(down, 500000)
-			m.Observe(now, 120*time.Millisecond, true)
+			measuredPaths(m, now, 120*time.Millisecond, true)
 		}
 		snapshot := m.Snapshot()
 		reduced, other := snapshot.UploadCeilingMbps, snapshot.DownloadCeilingMbps
@@ -250,12 +262,12 @@ func TestLowDemandAndRemoteDelayDoNotInventCapacityCollapse(t *testing.T) {
 	now := time.Now()
 	for range 5 {
 		now = now.Add(time.Second)
-		m.Observe(now, 20*time.Millisecond, true)
+		measuredPaths(m, now, 20*time.Millisecond, true)
 	}
 	for range 5 {
 		now = now.Add(time.Second)
 		m.addBytes(true, 500000)
-		m.Observe(now, 120*time.Millisecond, true)
+		measuredPaths(m, now, 120*time.Millisecond, true)
 	}
 	if m.Snapshot().DownloadCeilingMbps != 100 {
 		t.Fatal("low application demand mistaken for congestion")
@@ -265,7 +277,7 @@ func TestLowDemandAndRemoteDelayDoNotInventCapacityCollapse(t *testing.T) {
 	}
 	for range 5 {
 		now = now.Add(time.Second)
-		m.Observe(now, 120*time.Millisecond, true)
+		measuredPaths(m, now, 120*time.Millisecond, true)
 	}
 	if m.Snapshot().DownloadCeilingMbps != 100 {
 		t.Fatal("zero traffic mistaken for cellular capacity")

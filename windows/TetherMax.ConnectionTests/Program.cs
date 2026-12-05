@@ -1,12 +1,17 @@
 using System.Net;
 using System.Net.Sockets;
 using TetherMax;
+Diagnostics.OutputDirectory=Path.Combine(Path.GetTempPath(),"TetherMax-validation","connection-"+Guid.NewGuid().ToString("N"));
 if(args.SequenceEqual(new[]{"--guardian-fixture"})){await Task.Delay(600);return;}
 if(args.Length==2&&args[0]=="--hotspot-reload"){
  HotspotPreferences.FilePath=args[1];var value=HotspotPreferences.Read();
  if(value?.Ssid!="Salon TV"||value.Band!=1||value.Password!="Loopback-Only-Password")throw new Exception("hotspot process reload failed");return;
 }
 static void Require(bool condition,string message){if(!condition)throw new Exception(message);}
+Diagnostics.Record("isolated-fixture",new IOException("fixture-secret-must-not-be-logged"));
+string isolatedLog=File.ReadAllText(Path.Combine(Diagnostics.OutputDirectory,"stability.log"));
+Require(isolatedLog.Contains("isolated-fixture")&&isolatedLog.Contains("System.IO.IOException")&&!isolatedLog.Contains("fixture-secret"),"test diagnostics location or secret omission failed");
+Console.WriteLine("PASS validation diagnostics are isolated from the application's live log and omit exception messages");
 foreach(string malformed in new[]{"null","[]","{bad}","{\"type\":1}","{\"type\":\"network-active\",\"guid\":\"invalid\",\"session\":\"fixture\"}","{\"type\":\"network-stopped\",\"recovered\":\"true\"}"}) {
  Require(!NetworkReport.TryParse(malformed,out var bad),"malformed report accepted");bad?.Dispose();
 }
@@ -33,6 +38,22 @@ for(int i=0;i<100;i++)Require(!usbAvailability.Observe(false,false),"persistent 
 Require(!usbAvailability.Observe(true,true)&&!usbAvailability.Observe(false,false)&&usbAvailability.Observe(false,false),"healthy observation did not reset loss state");
 usbAvailability.Reset();Require(!usbAvailability.Observe(false,false),"new session inherited transport loss");
 Console.WriteLine("PASS transient ADB omission preserves session, persistent loss requests cleanup once, healthy/new session resets");
+var usbRecovery=new UsbSessionRecovery();
+Require(usbRecovery.Observe(1000,true,true)==UsbRecoveryObservation.Healthy,"healthy USB entered recovery");
+Require(usbRecovery.Observe(2000,false,false)==UsbRecoveryObservation.Interrupted,"USB interruption not reported once");
+for(long tick=3000;tick<62000;tick+=1000)Require(usbRecovery.Observe(tick,false,false)==UsbRecoveryObservation.Waiting,"daily USB grace ended early or repeated notification");
+Require(usbRecovery.Observe(62000,false,false)==UsbRecoveryObservation.Expired,"USB recovery exceeded sixty seconds");
+Require(usbRecovery.Observe(63000,false,false)==UsbRecoveryObservation.Waiting,"expired USB repeated cleanup");
+Require(!usbRecovery.TryRepair(63000),"expired session still repaired channels");
+Require(usbRecovery.Observe(64000,true,true)==UsbRecoveryObservation.Restored,"same-session USB recovery not recognized");
+Require(usbRecovery.TryRepair(64000)&&!usbRecovery.TryRepair(64000),"overlapping repair batch admitted");
+usbRecovery.RepairFailed(64000);Require(!usbRecovery.TryRepair(67999)&&usbRecovery.TryRepair(68000),"failed repair did not back off");
+usbRecovery.RepairFailed(68000);Require(!usbRecovery.TryRepair(75999)&&usbRecovery.TryRepair(76000),"repeated repair did not increase backoff");
+for(int i=0;i<100;i++)usbRecovery.RepairFailed(100000);
+Require(!usbRecovery.TryRepair(129999)&&usbRecovery.TryRepair(130000),"repair backoff is not bounded to thirty seconds");
+usbRecovery.Reset();Require(usbRecovery.Observe(1,true,true)==UsbRecoveryObservation.Healthy&&usbRecovery.TryRepair(1),"manual stop/new session inherited recovery authority");
+usbRecovery.Observe(1000,false,false);Require(!usbRecovery.TryRepair(61000),"repair mutation started after the grace deadline");usbRecovery.Reset();
+Console.WriteLine("PASS existing-session USB sixty-second grace, single expiry, same-port repair batching and bounded backoff; reset clears authority");
 Pairing.Folder=Path.Combine(Path.GetTempPath(),"TetherMax-connect-"+Guid.NewGuid().ToString("N"));
 try {
  var settingsPath=Path.Combine(Pairing.Folder,"preferences.json");

@@ -28,7 +28,7 @@ try{
  File.WriteAllText(path,"truncated {");Check(SettingsFile.Read<UsageState>(path)?.Used==m.State.Used-10,"last parseable backup recovered");
  File.WriteAllText(path+".previous","bad");Check(SettingsFile.Read<UsageState>(path)==null,"both corrupt files detectable");
 }finally{foreach(string f in Directory.GetFiles(temp))File.Delete(f);Directory.Delete(temp);}
-using var empty=JsonDocument.Parse("{}");Check(NetworkDoctor.Explain(empty.RootElement).Contains("tek başına DNS arızası kanıtı değildir"),"missing metrics not fake diagnosis");
+using var empty=JsonDocument.Parse("{}");Check(NetworkDoctor.Explain(empty.RootElement).Contains("tek başına bağlantı arızası kanıtı değildir"),"missing path metrics do not invent a diagnosis");
 using var faulty=JsonDocument.Parse("{\"phoneNetwork\":\"UNAVAILABLE\",\"ProbeSamples\":20,\"ProbeLossPercent\":25,\"QueueP95Ms\":70,\"OverlimitDrops\":1,\"VisibleHosts\":1}");
 var explanation=NetworkDoctor.Explain(faulty.RootElement);
 Check(explanation.Contains("hücresel")&&explanation.Contains("yanıtsızlık")&&explanation.Contains("oyun pingi değildir")&&explanation.Contains("ICS/NAT"),"observed fault explanations retain scope");

@@ -3,13 +3,71 @@ package ipengine
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"github.com/CanKaya4/pdanetnobetci1/host/internal/bridge"
+	"gvisor.dev/gvisor/pkg/buffer"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"io"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
+
+type congestedDevice struct {
+	closed chan struct{}
+	once   sync.Once
+	writes int
+	fatal  error
+}
+
+func (d *congestedDevice) ReadPacket(ctx context.Context) ([]byte, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-d.closed:
+		return nil, io.EOF
+	}
+}
+func (d *congestedDevice) WritePacket(_ context.Context, _ []byte) error {
+	d.writes++
+	if d.writes == 1 || d.writes == 3 || d.writes == 4 {
+		return ErrPacketDropped
+	}
+	if d.writes == 2 || d.writes == 5 {
+		return nil
+	}
+	return d.fatal
+}
+func (d *congestedDevice) Close() error { d.once.Do(func() { close(d.closed) }); return nil }
+
+func TestDeviceCongestionKeepsPumpAliveButFatalErrorStopsIt(t *testing.T) {
+	e, err := New(Config{Transport: bridge.Transport{Address: "127.0.0.1:1", Token: strings.Repeat("a", 32)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	for i := 0; i < 4; i++ {
+		packet := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(ipv4Packet())})
+		var packets stack.PacketBufferList
+		packets.PushBack(packet)
+		if _, err := e.link.WritePackets(packets); err != nil {
+			t.Fatal(err)
+		}
+		packet.DecRef()
+	}
+	fatal := errors.New("device removed")
+	d := &congestedDevice{closed: make(chan struct{}), fatal: fatal}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := e.Run(ctx, d); !errors.Is(err, fatal) {
+		t.Fatalf("expected device removal, got %v", err)
+	}
+	if d.writes != 6 || e.Counters().DeviceDrops != 1 {
+		t.Fatalf("congestion stopped pump: writes=%d counters=%+v", d.writes, e.Counters())
+	}
+}
 
 func TestFramedPacketDeviceBoundaries(t *testing.T) {
 	a, b := net.Pipe()

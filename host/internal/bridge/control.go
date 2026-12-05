@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -15,14 +17,41 @@ import (
 )
 
 type RemoteStatus struct {
-	DNSProfile string       `json:"dnsProfile"`
-	Mode       traffic.Mode `json:"mode"`
-	Revision   uint64       `json:"revision"`
-	Uploaded   uint64       `json:"uploaded"`
-	Downloaded uint64       `json:"downloaded"`
-	Network    string       `json:"network"`
-	HostAgeMs  int64        `json:"hostAgeMs"`
+	DNSProfile                    string       `json:"dnsProfile"`
+	Mode                          traffic.Mode `json:"mode"`
+	Revision                      uint64       `json:"revision"`
+	Uploaded                      uint64       `json:"uploaded"`
+	Downloaded                    uint64       `json:"downloaded"`
+	Network                       string       `json:"network"`
+	HostAgeMs                     int64        `json:"hostAgeMs"`
+	NetworkIdentity               string       `json:"networkIdentity"`
+	PhoneUploadMetric             string       `json:"phoneUploadMetric"`
+	PhoneUploadSocketPendingBytes uint64       `json:"phoneUploadSocketPendingBytes"`
+	PhoneUploadBlockedMs          float64      `json:"phoneUploadBlockedMs"`
+	PhoneUploadWindowMs           int64        `json:"phoneUploadWindowMs"`
 }
+
+// Kernel socket acceptance pressure is not server ACK or radio capacity. Old
+// phones omit the marker and therefore cannot manufacture this evidence.
+func (s RemoteStatus) RelayUploadPressure() (uint64, time.Duration) {
+	if s.PhoneUploadMetric != "tcp-socket-acceptance" || s.PhoneUploadWindowMs < 500 || s.PhoneUploadWindowMs > 10000 ||
+		s.PhoneUploadSocketPendingBytes > 1<<30 || math.IsNaN(s.PhoneUploadBlockedMs) || math.IsInf(s.PhoneUploadBlockedMs, 0) || s.PhoneUploadBlockedMs < 0 {
+		return 0, 0
+	}
+	return s.PhoneUploadSocketPendingBytes, time.Duration(math.Min(30000, s.PhoneUploadBlockedMs) * float64(time.Millisecond))
+}
+
+func (s RemoteStatus) CellularIdentity() string {
+	if s.NetworkIdentity != "" {
+		return s.NetworkIdentity
+	}
+	// Compatibility with phones that append transient DNS diagnostics.
+	if i := strings.Index(s.Network, " · DNS-over-HTTPS"); i >= 0 {
+		return s.Network[:i]
+	}
+	return s.Network
+}
+
 type Control struct {
 	net.Conn
 	mu sync.Mutex

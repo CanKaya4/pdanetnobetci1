@@ -16,8 +16,10 @@ try {
  & "$bt/aapt2.exe" link -o "$out/base.apk" --manifest "$AndroidSource/AndroidManifest.xml" -I $androidJar --min-sdk-version 26 --target-sdk-version 35 "$out/resources.zip";Check
  $sources=Get-ChildItem engine/src,"$AndroidSource/src" -Recurse -Filter *.java | ForEach-Object FullName
  & "$javaBin/javac.exe" -encoding UTF-8 --release 8 -Xlint:all,-options -classpath $androidJar -d "$out/classes" $sources;Check
- $classes=Get-ChildItem "$out/classes" -Recurse -Filter *.class | ForEach-Object FullName
- & "$bt/d8.bat" --lib $androidJar --min-api 26 --output "$out/dex" $classes;Check
+ # Feed a single archive to the Windows batch wrapper; expanded class paths
+ # eventually exceed cmd.exe's command-line limit as the application grows.
+ & "$javaBin/jar.exe" --create --file "$out/classes.jar" -C "$out/classes" .;Check
+ & "$bt/d8.bat" --lib $androidJar --min-api 26 --output "$out/dex" "$out/classes.jar";Check
  Copy-Item "$out/base.apk" "$out/unsigned.apk"
  Push-Location "$out/dex"
  try {& "$javaBin/jar.exe" --update --file "$out/unsigned.apk" classes.dex;Check}finally{Pop-Location}

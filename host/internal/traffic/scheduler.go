@@ -74,6 +74,8 @@ func (s *scheduler) run() {
 	due := time.Now()
 	var grantedAt time.Time
 	grantedCost := 0
+	var backgroundGrantedAt time.Time
+	backgroundGrantedCost := 0
 	timer := time.NewTimer(time.Hour)
 	defer timer.Stop()
 	add := func(r *request) {
@@ -128,30 +130,46 @@ func (s *scheduler) run() {
 			}
 		}
 		queue = kept
-		if len(queue) > 0 && !time.Now().Before(due) {
-			best := 0
-			for i := 1; i < len(queue); i++ {
-				if queue[i].finish < queue[best].finish {
+		wait := time.Hour
+		if len(queue) > 0 {
+			now := time.Now()
+			bgRate := 0.0
+			if s.down {
+				bgRate = s.m.backgroundRate(true)
+			}
+			bgDue := due
+			if bgRate > 0 {
+				bgDue = maxTime(due, backgroundGrantedAt.Add(pacingDelay(backgroundGrantedCost, bgRate)))
+			}
+			best := -1
+			for i, r := range queue {
+				eligible := due
+				if r.class == Background {
+					eligible = bgDue
+				}
+				if now.Before(eligible) {
+					wait = min(wait, eligible.Sub(now))
+					continue
+				}
+				if best == -1 || r.finish < queue[best].finish {
 					best = i
 				}
 			}
-			r := queue[best]
-			queue = append(queue[:best], queue[best+1:]...)
-			s.pending.Add(-1)
-			virtual = max(virtual, r.finish)
-			rate, _, _ := s.m.policy(s.down, r.class)
-			due = time.Now()
-			grantedAt, grantedCost = due, r.cost
-			if rate > 0 {
-				due = due.Add(time.Duration(float64(r.cost) * float64(time.Second) / rate))
+			if best >= 0 {
+				r := queue[best]
+				queue = append(queue[:best], queue[best+1:]...)
+				s.pending.Add(-1)
+				virtual = max(virtual, r.finish)
+				rate, _, _ := s.m.policy(s.down, r.class)
+				grantedAt, grantedCost = now, r.cost
+				due = now.Add(pacingDelay(r.cost, rate))
+				if r.class == Background && bgRate > 0 {
+					backgroundGrantedAt, backgroundGrantedCost = now, r.cost
+				}
+				s.m.recordWait(time.Since(r.at))
+				r.done <- nil
+				continue
 			}
-			s.m.recordWait(time.Since(r.at))
-			r.done <- nil
-			continue
-		}
-		wait := time.Hour
-		if len(queue) > 0 {
-			wait = max(time.Until(due), time.Nanosecond)
 		}
 		timer.Reset(wait)
 		select {
@@ -181,16 +199,42 @@ func (s *scheduler) run() {
 	}
 }
 
+func pacingDelay(bytes int, rate float64) time.Duration {
+	if rate <= 0 {
+		return 0
+	}
+	return time.Duration(min(float64(24*time.Hour), float64(bytes)*float64(time.Second)/rate))
+}
+
+func maxTime(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return b
+	}
+	return a
+}
+
 type Flow struct {
-	manager *Manager
-	id      uint64
-	class   Class
-	ctx     context.Context
-	cancel  context.CancelFunc
-	once    sync.Once
+	datagrams datagramPriority
+	manager   *Manager
+	id        uint64
+	class     Class
+	owner     ownerKey
+	ctx       context.Context
+	cancel    context.CancelFunc
+	once      sync.Once
 }
 
 func (m *Manager) Flow(ctx context.Context, class Class) *Flow {
+	return m.flow(ctx, class, ownerKey{})
+}
+
+// IPv4Flow preserves process priority at the relay-side pacer as well as at
+// packet egress. Recheck ownership per grant: a game can start or stop mid-flow.
+func (m *Manager) IPv4Flow(ctx context.Context, class Class, protocol byte, local, remote [4]byte, localPort, remotePort uint16) *Flow {
+	return m.flow(ctx, class, ownerKey{Protocol: protocol, Local: local, Remote: remote, LocalPort: localPort, RemotePort: remotePort})
+}
+
+func (m *Manager) flow(ctx context.Context, class Class, owner ownerKey) *Flow {
 	m.mu.Lock()
 	m.next++
 	id := m.next
@@ -200,7 +244,7 @@ func (m *Manager) Flow(ctx context.Context, class Class) *Flow {
 	}
 	m.mu.Unlock()
 	ctx, cancel := context.WithCancel(ctx)
-	return &Flow{manager: m, id: id, class: class, ctx: ctx, cancel: cancel}
+	return &Flow{manager: m, id: id, class: class, owner: owner, ctx: ctx, cancel: cancel}
 }
 func (f *Flow) Close() {
 	f.once.Do(func() {
@@ -228,20 +272,44 @@ func (f *Flow) Wait(down bool, size int) error {
 	if down {
 		s = f.manager.down
 	}
-	return s.wait(f.ctx, f.id, f.class, size)
+	return s.wait(f.ctx, f.id, f.currentClass(f.class), size)
 }
 func (f *Flow) Datagram(down bool, size int) error {
-	class := f.class
-	if size <= 1200 {
-		class = Interactive
-	}
+	class := f.datagrams.class(time.Now(), down, size, f.class)
 	s := f.manager.up
 	if down {
 		s = f.manager.down
 	}
-	return s.wait(f.ctx, f.id, class, max(size, 1))
+	return s.wait(f.ctx, f.id, f.currentClass(class), max(size, 1))
 }
-func (f *Flow) Chunk() int { _, _, n := f.manager.policy(false, f.class); return n }
+
+func (f *Flow) currentClass(base Class) Class {
+	if f.owner.Protocol != 0 {
+		return f.manager.relayClass(f.owner, base)
+	}
+	return base
+}
+func (f *Flow) Paced(down bool) bool {
+	rate, _, _ := f.manager.policy(down, f.class)
+	return rate > 0 || (down && f.currentClass(f.class) == Background && f.manager.backgroundRate(true) > 0)
+}
+
+func (f *Flow) chunk(down bool) int {
+	rate, _, n := f.manager.policy(down, f.class)
+	if down && f.currentClass(f.class) == Background {
+		if bg := f.manager.backgroundRate(true); bg > 0 && (rate == 0 || bg < rate) {
+			rate = bg
+		}
+	}
+	if down && rate > 0 {
+		// Avoid timer-limited downloads while bounding the usual bulk grant
+		// to a few milliseconds of airtime ahead of interactive packets.
+		return min(16384, max(256, int(rate*.003)))
+	}
+	return n
+}
+
+func (f *Flow) Chunk() int { return f.chunk(false) }
 func (f *Flow) Count(down bool, n int) {
 	if n > 0 {
 		f.manager.addBytes(down, n)

@@ -21,9 +21,10 @@ internal sealed partial class Dashboard : Window
     readonly SmartNetworkPanel smartNetwork;
     readonly SemaphoreSlim operations=new(1,1);
     readonly ConnectionViewModel connection=new();
+    readonly NativeNavigation workspaceNavigation;
     bool connecting,authorizationRequired,userCanceled,polling;
     bool exitRequested,hideNoticeSeen,allowClose;
-    readonly RomanceScene mascot=new();
+    readonly ConnectionScene connectionArt=new();
     readonly LiveTrafficChart homeChart=new();
     readonly DispatcherTimer visualClock=new(){Interval=TimeSpan.FromSeconds(1)};
     SharingPanel sharing=null!;
@@ -34,6 +35,7 @@ internal sealed partial class Dashboard : Window
     readonly TextBlock sessionDetails=new(){FontSize=13,Foreground=UiTheme.Muted,Margin=new Thickness(0,10,0,0),TextWrapping=TextWrapping.Wrap};
     readonly CellularAvailability cellularAvailability=new();
     readonly UsbAvailability usbAvailability=new();
+    readonly UsbSessionRecovery usbSessionRecovery=new();
     TaskCompletionSource<bool>? profileApplied;TrafficSettings? pendingProfile; int reconnectAttempts;
     void Stage(string label) { connection.Status=label; state.Text=label; Note("Aşama · "+label);UpdateControls(); }
     void Phase(ConnectionPhase phase,string label) { connection.Advance(phase,label);Stage(label); }
@@ -62,32 +64,44 @@ internal sealed partial class Dashboard : Window
     {
         smartNetwork=new SmartNetworkPanel(preview);
         smartNetwork.Warning+=message=>{Note(message);tray?.ShowBalloonTip(6000,"DataShield",message,System.Windows.Forms.ToolTipIcon.Warning);};
-        InitializeComponent(); NativeNavigation.Apply(Navigation); InitializeGameFocus(preview); DataContext=connection; sharing=new SharingPanel(()=>systemNetwork,trafficPanel.SelectDns,()=>trafficPanel.Settings);SharingHost.Content=sharing;
-        Title="TetherMax · RC13"; Width=1120;Height=880;MinWidth=760;MinHeight=650;
+        InitializeComponent(); workspaceNavigation=new NativeNavigation(Navigation,WorkspaceTabs,SectionTabs,BackControl,PreferencesControl,WorkspaceTitle,WorkspaceSubtitle);PreviewKeyDown+=(_,e)=>{if(workspaceNavigation.HandleKey(e))e.Handled=true;};Shell.SizeChanged+=(_,_)=>BrandWord.Visibility=Shell.ActualWidth<920?Visibility.Collapsed:Visibility.Visible;CommandStatus.SetBinding(TextBlock.TextProperty,new System.Windows.Data.Binding("Text"){Source=state});InitializeGameFocus(preview); DataContext=connection; sharing=new SharingPanel(()=>systemNetwork,trafficPanel.SelectDns,()=>trafficPanel.Settings);SharingHost.Content=sharing;
+        Title="TetherMax · RC20"; Width=1120;Height=880;MinWidth=760;MinHeight=650;
         Background=UiTheme.Background;
-        var panel=new StackPanel { Margin=new Thickness(28) }; HomeHost.Content=panel;
-        panel.Children.Add(new TextBlock{Text="Genel Bakış",FontSize=34,FontFamily=new FontFamily("Georgia"),Foreground=UiTheme.Ink,Margin=new Thickness(0,0,0,16)});
-        var hero=new Border{Background=UiTheme.Surface,CornerRadius=new CornerRadius(22),Padding=new Thickness(24),Margin=new Thickness(0,0,0,18),BorderBrush=UiTheme.Button,BorderThickness=new Thickness(1)};
-        var heroGrid=new Grid();heroGrid.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});heroGrid.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(0.85,GridUnitType.Star)});hero.Child=heroGrid;
-        var heroContent=new StackPanel{VerticalAlignment=VerticalAlignment.Center};heroGrid.Children.Add(heroContent);mascot.MinWidth=0;mascot.Height=180;Grid.SetColumn(mascot,1);heroGrid.Children.Add(mascot);
-        hero.SizeChanged+=(_,_)=>{bool compact=hero.ActualWidth<450;mascot.Visibility=compact?Visibility.Collapsed:Visibility.Visible;heroGrid.ColumnDefinitions[1].Width=compact?new GridLength(0):new GridLength(0.85,GridUnitType.Star);};heroContent.Children.Add(new TextBlock{Text="USB bağlantısı",FontSize=20,FontFamily=new FontFamily("Georgia"),Foreground=UiTheme.Ink,Margin=new Thickness(0,4,0,0)});heroContent.Children.Add(state);heroContent.Children.Add(sessionDetails);panel.Children.Add(hero);
-        DevicesHost.Children.Add(new TextBlock{Text="Güvenilen USB telefonu",FontSize=28});DevicesHost.Children.Add(devices);
-        var summary=new MetricsDashboard();panel.Children.Add(summary);var chartBody=new StackPanel();chartBody.Children.Add(new TextBlock{Text="Trafik",FontFamily=new FontFamily("Georgia"),FontSize=20});chartBody.Children.Add(homeChart);panel.Children.Add(new Border{Background=UiTheme.Surface,CornerRadius=new CornerRadius(20),Padding=new Thickness(20),Margin=new Thickness(0,0,0,16),Child=chartBody,BorderBrush=UiTheme.Button,BorderThickness=new Thickness(1)});trafficPanel.MetricsReset=()=>{summary.Clear();homeChart.Clear();smartNetwork.Disconnected();};trafficPanel.MetricsUpdated=data=>{smartNetwork.Accept(data);if(!UiTheme.GameSession){summary.Accept(data);homeChart.Accept(data);}gamePanel.Accept(data);if(pendingProfile!=null&&pendingProfile.Acknowledged(data))profileApplied?.TrySetResult(true);};
-        var gameShortcut=new Border{Background=UiTheme.Surface,CornerRadius=new CornerRadius(18),Padding=new Thickness(18),BorderBrush=UiTheme.Button,BorderThickness=new Thickness(1)};var shortcutRow=new DockPanel();var shortcutButton=new Button{Content="Oyunları yönet",Padding=new Thickness(18,10,18,10),HorizontalAlignment=HorizontalAlignment.Right};shortcutButton.Click+=(_,_)=>Navigation.SelectedIndex=2;DockPanel.SetDock(shortcutButton,Dock.Right);shortcutRow.Children.Add(shortcutButton);shortcutRow.Children.Add(new TextBlock{Text="Oyun modu",FontSize=20,FontFamily=new FontFamily("Georgia"),VerticalAlignment=VerticalAlignment.Center});gameShortcut.Child=shortcutRow;panel.Children.Add(gameShortcut);
-        var modeFeedback=new TextBlock{Foreground=UiTheme.Accent,TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,0,0,18)};ModesHost.Children.Add(modeFeedback);
-        var modeChoices=new List<(string Id,Button Button)>();
-        trafficPanel.StatusChanged+=()=>{modeFeedback.Text=trafficPanel.StatusText;foreach(var item in modeChoices){item.Button.IsEnabled=!trafficPanel.IsApplying;item.Button.Content=item.Id==trafficPanel.Settings.Mode?"✓ Seçili":"Profili seç";}};
-        foreach(var mode in new[]{("auto","Otomatik","Akıllı profil seçimi"),("gaming","Oyun","Gecikme odaklı trafik öncelikleri"),("streaming","Film / Dizi","Video ve paylaşılan bağlantı"),("daily","Günlük","Dengeli kullanım"),("maximum","Maksimum Hız","Aktarım odaklı profil")}) {
-            var box=new Border{CornerRadius=new CornerRadius(16),Background=UiTheme.Surface,Padding=new Thickness(20),Margin=new Thickness(0,0,0,14)};
-            var row=new StackPanel();box.Child=row;row.Children.Add(new TextBlock{Text=mode.Item2,FontSize=22});row.Children.Add(new TextBlock{Text=mode.Item3,Margin=new Thickness(0,8,0,12)});var select=Button(row,"Profili seç",async()=>await trafficPanel.SelectMode(mode.Item1));modeChoices.Add((mode.Item1,select));ModesHost.Children.Add(box);
-        }
-        var actions=new WrapPanel{Margin=new Thickness(0,16,0,0)};heroContent.Children.Add(actions);
+        var panel=new StackPanel { Margin=new Thickness(30,0,30,12),MaxWidth=1440,HorizontalAlignment=HorizontalAlignment.Stretch }; HomeHost.Content=panel;
+        var overview=new Grid();overview.ColumnDefinitions.Add(new ColumnDefinition());overview.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(280)});overview.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});overview.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});
+        var hero=new Border{Background=UiTheme.Surface,CornerRadius=new CornerRadius(28),Padding=new Thickness(28),MinHeight=242};
+        var heroGrid=new Grid();heroGrid.ColumnDefinitions.Add(new ColumnDefinition());heroGrid.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(0.8,GridUnitType.Star)});hero.Child=heroGrid;
+        var heroContent=new StackPanel{VerticalAlignment=VerticalAlignment.Center};heroGrid.Children.Add(heroContent);connectionArt.Height=190;Grid.SetColumn(connectionArt,1);heroGrid.Children.Add(connectionArt);
+        heroContent.Children.Add(new TextBlock{Text="KİŞİSEL BAĞLANTIN",FontSize=10,FontWeight=FontWeights.SemiBold,Foreground=UiTheme.Muted,Margin=new Thickness(0,0,0,14)});
+        state.FontSize=30;state.FontWeight=FontWeights.SemiBold;state.Margin=new Thickness(0,0,0,12);heroContent.Children.Add(state);
+        heroContent.Children.Add(new TextBlock{Text="Telefonundan bilgisayarına.\nDoğrudan USB üzerinden.",FontSize=15,LineHeight=23,Foreground=UiTheme.Muted,TextWrapping=TextWrapping.Wrap});
+        sessionDetails.Text="Başlamak için alttaki Bağlan düğmesini kullan.";heroContent.Children.Add(sessionDetails);overview.Children.Add(hero);
+        var quick=new Border{Background=UiTheme.Surface,CornerRadius=new CornerRadius(28),Padding=new Thickness(20),Margin=new Thickness(16,0,0,0)};var quickBody=new StackPanel();quick.Child=quickBody;
+        quickBody.Children.Add(new TextBlock{Text="Kontrol merkezi",FontSize=17,FontWeight=FontWeights.SemiBold,Margin=new Thickness(2,2,0,12)});var quickItems=new WrapPanel();quickBody.Children.Add(quickItems);
+        void Link(Panel parent,string label,string detail,int destination){var body=new Grid();body.ColumnDefinitions.Add(new ColumnDefinition());body.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});var text=new StackPanel();text.Children.Add(new TextBlock{Text=label,FontSize=13,FontWeight=FontWeights.SemiBold});text.Children.Add(new TextBlock{Text=detail,Foreground=UiTheme.Muted,FontSize=11,TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,5,8,0)});body.Children.Add(text);var arrow=new TextBlock{Text="›",FontSize=23,Foreground=UiTheme.Muted,VerticalAlignment=VerticalAlignment.Center};Grid.SetColumn(arrow,1);body.Children.Add(arrow);var button=new Button{Content=body,Background=System.Windows.Media.Brushes.Transparent,HorizontalContentAlignment=HorizontalAlignment.Stretch,Padding=new Thickness(4,10,4,10),Margin=new Thickness(0,0,0,3)};if(parent is WrapPanel)button.Width=210;System.Windows.Automation.AutomationProperties.SetName(button,label);button.Click+=(_,_)=>workspaceNavigation.Select(destination);parent.Children.Add(button);}
+        Link(quickItems,"Telefon ve USB","Güvenilen cihazını seç.",3);Link(quickItems,"Wi-Fi paylaşımı","Diğer cihazlara internet aktar.",5);Link(quickItems,"Bağlantı yardımı","Tanılama araçlarını aç.",7);Grid.SetColumn(quick,1);overview.Children.Add(quick);panel.Children.Add(overview);
+        overview.SizeChanged+=(_,_)=>{bool compact=overview.ActualWidth<850;overview.ColumnDefinitions[1].Width=compact?new GridLength(0):new GridLength(280);Grid.SetColumn(quick,compact?0:1);Grid.SetRow(quick,compact?1:0);quick.Margin=compact?new Thickness(0,16,0,0):new Thickness(16,0,0,0);};
+        hero.SizeChanged+=(_,_)=>{bool compact=hero.ActualWidth<570;connectionArt.Visibility=compact?Visibility.Collapsed:Visibility.Visible;heroGrid.ColumnDefinitions[1].Width=compact?new GridLength(0):new GridLength(0.8,GridUnitType.Star);};
+        DevicesHost.Children.Add(new TextBlock{Text="Güvenilen telefon",FontSize=21,FontWeight=FontWeights.SemiBold});DevicesHost.Children.Add(new TextBlock{Text="İlk bağlantıda iki ekrandaki kısa kodu karşılaştır. Sonraki bağlantılarda cihazın hatırlanır.",Foreground=UiTheme.Muted,TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,10,0,8)});DevicesHost.Children.Add(devices);
+        Link(DevicesHost,"Wi-Fi paylaşımı","USB internetini evdeki cihazlarla paylaş.",5);
+        var summary=new MetricsDashboard();panel.Children.Add(new Border{Background=UiTheme.Surface,CornerRadius=new CornerRadius(24),Padding=new Thickness(8),Margin=new Thickness(0,18,0,18),Child=summary});
+        var chartBody=new StackPanel();var chartTitle=new DockPanel();var analysisLink=new Button{Content="Analizi aç  ›",Background=System.Windows.Media.Brushes.Transparent,Foreground=UiTheme.Accent,Padding=new Thickness(0),FontSize=12,MinHeight=24};analysisLink.Click+=(_,_)=>workspaceNavigation.Select(4);DockPanel.SetDock(analysisLink,Dock.Right);chartTitle.Children.Add(analysisLink);chartTitle.Children.Add(new TextBlock{Text="Canlı trafik",FontSize=18,FontWeight=FontWeights.SemiBold});chartBody.Children.Add(chartTitle);chartBody.Children.Add(homeChart);panel.Children.Add(new Border{Background=UiTheme.Surface,CornerRadius=new CornerRadius(24),Padding=new Thickness(24,20,24,10),Child=chartBody});
+        trafficPanel.MetricsReset=()=>{summary.Clear();homeChart.Clear();smartNetwork.Disconnected();};trafficPanel.MetricsUpdated=data=>{smartNetwork.Accept(data);if(!UiTheme.GameSession){summary.Accept(data);homeChart.Accept(data);}gamePanel.Accept(data);if(pendingProfile!=null&&pendingProfile.Acknowledged(data))profileApplied?.TrySetResult(true);};
+        var profileBody=new StackPanel();profileBody.Children.Add(new TextBlock{Text="Kullanım profili",FontSize=21,FontWeight=FontWeights.SemiBold});profileBody.Children.Add(new TextBlock{Text="Bağlantını ne için kullandığına göre bir profil seç.",Foreground=UiTheme.Muted,Margin=new Thickness(0,8,0,16)});
+        var profileChoices=new WrapPanel();profileBody.Children.Add(profileChoices);var modeFeedback=new TextBlock{Foreground=UiTheme.Accent,TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,10,0,0)};profileBody.Children.Add(modeFeedback);
+        ModesHost.Children.Insert(0,new Border{Background=UiTheme.Surface,CornerRadius=new CornerRadius(24),Padding=new Thickness(24),Margin=new Thickness(0,0,0,18),Child=profileBody});
+        var modeChoices=new List<(string Id,string Label,Button Button)>();
+        void RefreshProfiles(){modeFeedback.Text=trafficPanel.StatusText;foreach(var item in modeChoices){bool selected=item.Id==trafficPanel.Settings.Mode;item.Button.IsEnabled=!trafficPanel.IsApplying;item.Button.Content=(selected?"✓  ":"")+item.Label;item.Button.Background=selected?UiTheme.Ink:UiTheme.Button;item.Button.Foreground=selected?UiTheme.Surface:UiTheme.Ink;}}
+        trafficPanel.StatusChanged+=RefreshProfiles;
+        foreach(var mode in new[]{("auto","Otomatik","Akıllı profil seçimi"),("gaming","Oyun","Gecikme odaklı trafik öncelikleri"),("streaming","Film / Dizi","Video ve paylaşılan bağlantı"),("daily","Günlük / İş","Dengeli kullanım"),("maximum","Maksimum Hız","Aktarım odaklı profil")}) {var select=Button(profileChoices,mode.Item2,async()=>await trafficPanel.SelectMode(mode.Item1));select.ToolTip=mode.Item3;modeChoices.Add((mode.Item1,mode.Item2,select));}
+        RefreshProfiles();
+        var actions=ConnectionActions;
         var diagnostics=new WrapPanel(); DiagnosticsHost.Content=new StackPanel(); ((StackPanel)DiagnosticsHost.Content).Children.Add(diagnostics);
         Button(DevicesHost,"Telefonları yenile",async()=>await Refresh());
         cancelControl=Button(actions,"İptal",async()=>{userCanceled=true;session?.Cancel();await Disconnect();});
         connectControl=Button(actions,"Bağlan",async()=>await ConnectSystemNetwork(false)); disconnectControl=Button(actions,"Bağlantıyı kes",async()=>{reconnect.IsChecked=false;await Disconnect();});
-        connectControl.Background=new SolidColorBrush(Color.FromRgb(166,79,104));connectControl.Foreground=Brushes.White;disconnectControl.Background=new SolidColorBrush(Color.FromRgb(129,65,83));disconnectControl.Foreground=Brushes.White;
-        foreach(var control in new[]{connectControl,disconnectControl}){control.FontSize=18;control.MinWidth=190;control.Padding=new Thickness(24,16,24,16);}UpdateControls();
+        connectControl.Background=new SolidColorBrush(Color.FromRgb(0,102,204));connectControl.Foreground=Brushes.White;disconnectControl.Background=UiTheme.Button;disconnectControl.Foreground=UiTheme.Ink;
+        foreach(var control in new[]{connectControl,disconnectControl}){control.FontSize=14;control.FontWeight=FontWeights.SemiBold;control.MinWidth=142;control.Padding=new Thickness(22,11,22,11);control.Margin=new Thickness(8,0,0,0);}UpdateControls();
         Button(diagnostics,"İnternet testi",async()=>await Diagnose());
         Button(diagnostics,"IP motoru testi",async()=>await DiagnoseIP());
         Button(diagnostics,"Windows ağ yolu raporu",async()=>await AuditNetwork());
@@ -100,13 +114,13 @@ internal sealed partial class Dashboard : Window
         });
         Button(diagnostics,"Sistem geneli USB testi",async()=>await ConnectSystemNetwork());
         Button(diagnostics,"Eşleştirmeyi unut",async()=>{await Disconnect();if(devices.SelectedItem is Device d){Pairing.Forget(d.Serial);Note("Windows eşleştirmesi silindi. Telefonda da Güvenilen bilgisayarları unut seçeneğini kullanın.");}});
-        panel.Children.Add(reconnect);
+
         var startup=new CheckBox{Content="Windows açılışında TetherMax’i aç",Foreground=UiTheme.Ink,Margin=new Thickness(0,4,0,12)};
         if(!preview)try{using var key=Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run");startup.IsChecked=key?.GetValue("TetherMax") is string;}
         catch(Exception error)when(error is System.Security.SecurityException or UnauthorizedAccessException or IOException){startup.IsEnabled=false;Note("Windows başlangıç tercihi okunamadı: "+error.Message);}
         startup.Checked+=(_,_)=>SetStartup(true);
         startup.Unchecked+=(_,_)=>SetStartup(false);
-        SettingsHost.Content=new StackPanel(); ((StackPanel)SettingsHost.Content).Children.Add(startup);
+        SettingsHost.Content=new StackPanel();Link((StackPanel)SettingsHost.Content,"Tanılama ve destek","Ağ raporları, bağlantı testleri ve kurtarma araçları.",7);((StackPanel)SettingsHost.Content).Children.Add(startup);((StackPanel)SettingsHost.Content).Children.Add(reconnect);
         var help=new TextBlock{Foreground=UiTheme.Muted,TextWrapping=TextWrapping.Wrap,Text="Telefon: TetherMax → Hücresel motoru başlat. Windows: Bağlan → UAC onayı. X veya simge durumuna küçültme ile sistem tepsisinde çalışır. Mevcut tek interneti sağlayan USB tethering’i güvenli alternatif olmadan kapatmayın. Kota bağımsızlığı doğrulanmadı."};((StackPanel)SettingsHost.Content).Children.Add(help);
         var trayMenu=new System.Windows.Forms.ContextMenuStrip();
         void Open(int page=0){if(closing||allowClose)return;Show();WindowState=WindowState.Normal;Navigation.SelectedIndex=page;Activate();}
@@ -118,20 +132,21 @@ internal sealed partial class Dashboard : Window
         trayMenu.Items.Add(new System.Windows.Forms.ToolStripSeparator());
         trayMenu.Items.Add("Çıkış",null,(_,_)=>Dispatcher.Invoke(()=>{if(closing)return;if(MessageBox.Show(this,"TetherMax kapatılacak. Etkin USB interneti ve hotspot bağlantıları kesilebilir. Çıkılsın mı?","Güvenli çıkış",MessageBoxButton.OKCancel,MessageBoxImage.Question)!=MessageBoxResult.OK){RequestExit(false);return;}RequestExit(true);}));
         trayMenu.Opening+=(_,_)=>{connectionItem.Text="Bağlantı · "+state.Text;hotspotItem.Text="Hotspot · "+sharing.StatusText;toggle.Enabled=!connecting&&!closing;};
-        tray=new System.Windows.Forms.NotifyIcon{Text="TetherMax · Romantic Edition",Icon=new System.Drawing.Icon(Path.Combine(root,"Assets","tethermax.ico")),Visible=!preview,ContextMenuStrip=trayMenu};
+        tray=new System.Windows.Forms.NotifyIcon{Text="TetherMax",Icon=new System.Drawing.Icon(Path.Combine(root,"Assets","tethermax.ico")),Visible=!preview,ContextMenuStrip=trayMenu};
         tray.DoubleClick+=(_,_)=>Dispatcher.Invoke(()=>Open());
         StateChanged+=(_,_)=>{if(WindowState==WindowState.Minimized)Hide();};
         Closed+=(_,_)=>{visualClock.Stop();timer.Stop();tray.Visible=false;tray.Dispose();trayMenu.Dispose();};
         try {
             if(!preview) { var saved=SettingsFile.Read<Preferences>(SettingsPath);UiTheme.Motion=saved?.Motion??1;UiTheme.Transparency=saved?.Transparency??true;hideNoticeSeen=saved?.HideNoticeSeen??false;UiTheme.SetLight(saved?.LightTheme??true);selectedSerial=saved?.Serial;reconnect.IsChecked=saved?.Reconnect==true;trafficPanel.Load(saved?.Traffic??new()); }
         } catch { Note("Tercihler okunamadı; otomatik bağlantı kapalı tutuldu."); }
-        var light=new CheckBox{Content="Açık tema",IsChecked=UiTheme.Light,Foreground=UiTheme.Ink,Margin=new Thickness(0,16,0,16)};((StackPanel)SettingsHost.Content).Children.Add(light);light.Checked+=(_,_)=>{UiTheme.SetLight(true);SavePreferences();};light.Unchecked+=(_,_)=>{UiTheme.SetLight(false);SavePreferences();};
+        RefreshProfiles();
+        var light=new CheckBox{Content="Açık tema",IsChecked=UiTheme.Light,Foreground=UiTheme.Ink,Margin=new Thickness(0,16,0,16)};((StackPanel)SettingsHost.Content).Children.Add(light);light.Checked+=(_,_)=>{UiTheme.SetLight(true);connectionArt.InvalidateVisual();SavePreferences();};light.Unchecked+=(_,_)=>{UiTheme.SetLight(false);connectionArt.InvalidateVisual();SavePreferences();};
         var motion=new ComboBox{ItemsSource=new[]{"Animasyonlar · Kapalı","Animasyonlar · Az","Animasyonlar · Tam"},SelectedIndex=UiTheme.Motion,Margin=new Thickness(0,0,0,16)};
         motion.SelectionChanged+=(_,_)=>{UiTheme.Motion=motion.SelectedIndex;SavePreferences();};((StackPanel)SettingsHost.Content).Children.Add(motion);
-        var glass=new CheckBox{Content="Saydam kart yüzeyleri",IsChecked=UiTheme.Transparency,Margin=new Thickness(0,0,0,16)};
+        var glass=new CheckBox{Content="Saydam gezinme yüzeyleri",IsChecked=UiTheme.Transparency,Margin=new Thickness(0,0,0,16)};
         glass.Click+=(_,_)=>{UiTheme.Transparency=glass.IsChecked==true;UiTheme.SetLight(UiTheme.Light);SavePreferences();};((StackPanel)SettingsHost.Content).Children.Add(glass);
-        var notice=new CheckBox{Content="Tepsiye gizleme bilgisini tekrar gösterme",IsChecked=hideNoticeSeen};notice.Click+=(_,_)=>{hideNoticeSeen=notice.IsChecked==true;SavePreferences();};((StackPanel)SettingsHost.Content).Children.Add(notice);
-        visualClock.Tick+=(_,_)=>{if(!IsVisible)return;mascot.Mood=connecting?"connecting":connectedAt.HasValue?"connected":connection.Phase==ConnectionPhase.Idle?"idle":"error";if(!UiTheme.GameSession)mascot.InvalidateVisual();if(connectedAt.HasValue){var elapsed=DateTime.UtcNow-connectedAt.Value;sessionDetails.Text=((devices.SelectedItem as Device)?.Model??"Telefon")+" · USB · "+$"{(int)elapsed.TotalHours:00}:{elapsed.Minutes:00}:{elapsed.Seconds:00}";}};
+        var notice=new CheckBox{Content="Tepsiye gizleme bilgisini tekrar gösterme",IsChecked=hideNoticeSeen};notice.Click+=(_,_)=>{hideNoticeSeen=notice.IsChecked==true;SavePreferences();};((StackPanel)SettingsHost.Content).Children.Add(notice);var preferencesBody=(StackPanel)SettingsHost.Content;SettingsHost.Content=null;SettingsHost.Content=new Border{Background=UiTheme.Surface,CornerRadius=new CornerRadius(24),Padding=new Thickness(24),MaxWidth=880,HorizontalAlignment=HorizontalAlignment.Left,Child=preferencesBody};
+        visualClock.Tick+=(_,_)=>{if(!IsVisible)return;connectionArt.Mood=connecting?"connecting":connectedAt.HasValue?"connected":connection.Phase==ConnectionPhase.Idle?"idle":"error";if(connectedAt.HasValue){var elapsed=DateTime.UtcNow-connectedAt.Value;sessionDetails.Text=((devices.SelectedItem as Device)?.Model??"Telefon")+" · USB · "+$"{(int)elapsed.TotalHours:00}:{elapsed.Minutes:00}:{elapsed.Seconds:00}";}};
         if(!preview)visualClock.Start();
         reconnect.Checked+=(_,_)=>SavePreferences();reconnect.Unchecked+=(_,_)=>SavePreferences();
         ((StackPanel)DiagnosticsHost.Content).Children.Add(new TextBlock{Text="Bağlan: Windows IPv4 internetini USB üzerinden aktarır. IPv6 kaçak koruması etkin. Günlük modda uygulama süre/veri sınırı yoktur.",Foreground=UiTheme.Muted,TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,12,0,20)});
@@ -144,12 +159,12 @@ internal sealed partial class Dashboard : Window
         Closing+=(_,e)=>{
             if(preview&&!lifecycleTest||allowClose)return;
             e.Cancel=true;if(closing)return;
-            if(!exitRequested){Hide();if(!preview&&!hideNoticeSeen){tray.ShowBalloonTip(4000,"TetherMax","TetherMax arka planda çalışmaya devam ediyor 💗",System.Windows.Forms.ToolTipIcon.Info);hideNoticeSeen=true;SavePreferences();}return;}
+            if(!exitRequested){Hide();if(!preview&&!hideNoticeSeen){tray.ShowBalloonTip(4000,"TetherMax","TetherMax arka planda çalışmaya devam ediyor.",System.Windows.Forms.ToolTipIcon.Info);hideNoticeSeen=true;SavePreferences();}return;}
             closing=true;timer.Stop();visualClock.Stop();
             _=CompleteExit();
         };
         Navigation.SelectionChanged+=(_,e)=>{if(e.Source!=Navigation||!UiTheme.Animate)return;if(Navigation.SelectedContent is FrameworkElement page){page.BeginAnimation(OpacityProperty,new System.Windows.Media.Animation.DoubleAnimation(0.3,1,TimeSpan.FromMilliseconds(180)));}};
-        if(!preview)Loaded+=(_,_)=>Note("RC13 · Ayar dosyası: "+SettingsPath);
+        if(!preview)Loaded+=(_,_)=>Note("RC20 · Ayar dosyası: "+SettingsPath);
     }
     internal Func<Task>? ExitCleanupForTest;
     internal void ActivateExisting(){if(closing||allowClose||Dispatcher.HasShutdownStarted)return;Show();if(WindowState==WindowState.Minimized)WindowState=WindowState.Normal;Activate();}
@@ -185,13 +200,13 @@ internal sealed partial class Dashboard : Window
     void RequestExit(bool confirmed){if(!confirmed)return;exitRequested=true;Close();}
     internal void RunOfflineUiChecks(){
         smartNetwork.VerifyOffline();
-        RomanceScene.VerifyOfflineRendering();
+        workspaceNavigation.VerifyOffline();
         void Require(bool ok,string message){if(!ok)throw new InvalidOperationException(message);}
         for(int tick=0;tick<100;tick++){wantsDaily=true;ConnectSystemNetwork(false,true).GetAwaiter().GetResult();Require(!wantsDaily&&systemNetwork==null&&engine==null&&!connecting,"automatic retry reached elevation or created a worker");}
         hideNoticeSeen=true;Show();Close();Require(!IsVisible&&!closing&&!exitRequested,"X must hide without beginning cleanup");
         Show();WindowState=WindowState.Normal;Require(IsVisible,"same window must reopen");
         for(int i=0;i<Navigation.Items.Count;i++){Navigation.SelectedIndex=i;UpdateLayout();}
-        foreach(bool light in new[]{true,false,true}){UiTheme.SetLight(light);UpdateLayout();Require(UiTheme.Light==light,"theme switch");}
+        foreach(bool light in new[]{true,false,true}){UiTheme.SetLight(light);connectionArt.InvalidateVisual();UpdateLayout();Require(UiTheme.Light==light,"theme switch");}
         foreach(var size in new[]{new Size(760,650),new Size(1120,850),new Size(1440,1000)}){Width=size.Width;Height=size.Height;UpdateLayout();Require(ActualWidth>=760,"responsive layout");}
         Require(UiTheme.Bytes(1_500_000)=="1.5 MB"||UiTheme.Bytes(1_500_000)=="1,5 MB","byte units");
         RequestExit(false);Require(IsVisible&&!exitRequested,"cancel must keep the app running");
@@ -262,6 +277,9 @@ internal sealed partial class Dashboard : Window
     async Task Refresh(bool duringConnect=false)
     {
         if(busy||(!duringConnect&&connecting)||refreshing)return;refreshing=true;refreshFinished=new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var inspectedNetwork=systemNetwork;var inspectedEngine=engine;string? inspectedSerial=selectedSerial;
+        string? inspectedPair=pairForward,inspectedData=dataForward;
+        bool OwnsSession()=>!closing&&!userCanceled&&ReferenceEquals(systemNetwork,inspectedNetwork)&&ReferenceEquals(engine,inspectedEngine)&&selectedSerial==inspectedSerial;
         try{
             var old=(devices.SelectedItem as Device)?.Serial??selectedSerial;
             var output=await Adb("devices","-l");var list=new List<Device>();bool unauthorized=false;
@@ -281,27 +299,52 @@ internal sealed partial class Dashboard : Window
             }
             authorizationRequired=unauthorized&&list.Count==0;
             devices.ItemsSource=list;devices.SelectedItem=list.FirstOrDefault(d=>d.Serial==old)??list.FirstOrDefault();
-            if(engine!=null||systemNetwork!=null) {
-                bool present=list.Any(d=>d.Serial==selectedSerial),channels=false;
+            if((inspectedEngine!=null||inspectedNetwork!=null)&&OwnsSession()) {
+                bool present=list.Any(d=>d.Serial==inspectedSerial),channels=false;
                 if(present){
                     string forwards=await Adb("forward","--list");
-                    foreach(var owned in new[]{(Local:pairForward,Remote:"io.tethermax.pair.v2"),(Local:dataForward,Remote:"io.tethermax.usb.v1")}) {
-                        if(OwnedForward.Inspect(forwards,selectedSerial!,owned.Local,owned.Remote)!=ForwardState.Missing)continue;
-                        // Preserve the worker's existing ports; never steal/rebind another mapping.
-                        try{await Adb("-s",selectedSerial!,"forward","--no-rebind",owned.Local!,"localabstract:"+owned.Remote);Note("Eksik TetherMax USB kanalı aynı portta onarıldı.");}
-                        catch(IOException error){Diagnostics.Record("usb-forward-repair",error);}
+                    if(!OwnsSession())return;
+                    bool initiallyExact=OwnedForward.Inspect(forwards,inspectedSerial!,inspectedPair,"io.tethermax.pair.v2")==ForwardState.Exact&&OwnedForward.Inspect(forwards,inspectedSerial!,inspectedData,"io.tethermax.usb.v1")==ForwardState.Exact;
+                    if(!initiallyExact&&wantsDaily&&!connecting&&inspectedNetwork?.Active==true) {
+                        // Start the grace when loss is known, before a repair command
+                        // can spend its own timeout waiting on an unavailable phone.
+                        var interruption=usbSessionRecovery.Observe(Environment.TickCount64,true,false);
+                        if(interruption==UsbRecoveryObservation.Interrupted)Stage("USB geçici kesildi · mevcut oturum korunuyor, aynı kanallar 60 sn içinde onarılacak");
+                        if(interruption==UsbRecoveryObservation.Expired){await Disconnect(true);Note("USB onarım süresi doldu; mevcut TetherMax oturumu güvenli biçimde kapatıldı.");return;}
+                    }
+                    if(usbSessionRecovery.TryRepair(Environment.TickCount64)) {
+                        IOException? failure=null;
+                        foreach(var owned in new[]{(Local:inspectedPair,Remote:"io.tethermax.pair.v2"),(Local:inspectedData,Remote:"io.tethermax.usb.v1")}) {
+                            if(!OwnsSession())return;
+                            if(OwnedForward.Inspect(forwards,inspectedSerial!,owned.Local,owned.Remote)!=ForwardState.Missing)continue;
+                            // Restore only this session's same ports. Foreign mappings are never rebound.
+                            try{await Adb("-s",inspectedSerial!,"forward","--no-rebind",owned.Local!,"localabstract:"+owned.Remote);if(OwnsSession())Note("Eksik TetherMax USB kanalı aynı portta onarıldı.");}
+                            catch(IOException error){failure??=error;}
+                        }
+                        if(failure!=null){usbSessionRecovery.RepairFailed(Environment.TickCount64);Diagnostics.Record("usb-forward-repair",failure);}
                     }
                     forwards=await Adb("forward","--list");
-                    channels=OwnedForward.Inspect(forwards,selectedSerial!,pairForward,"io.tethermax.pair.v2")==ForwardState.Exact&&OwnedForward.Inspect(forwards,selectedSerial!,dataForward,"io.tethermax.usb.v1")==ForwardState.Exact;
+                    channels=OwnedForward.Inspect(forwards,inspectedSerial!,inspectedPair,"io.tethermax.pair.v2")==ForwardState.Exact&&OwnedForward.Inspect(forwards,inspectedSerial!,inspectedData,"io.tethermax.usb.v1")==ForwardState.Exact;
                 }
-                if(usbAvailability.Observe(present,channels)){await Disconnect(true);Note("USB cihazı/aktarım kanalı iki denetimde yok; yalnızca TetherMax bağlantısı kapatıldı.");}
+                if(!OwnsSession())return;
+                if(wantsDaily&&!connecting&&inspectedNetwork?.Active==true) {
+                    var observation=usbSessionRecovery.Observe(Environment.TickCount64,present,channels);
+                    if(observation==UsbRecoveryObservation.Interrupted)Stage("USB geçici kesildi · mevcut oturum korunuyor, aynı kanallar 60 sn içinde onarılacak");
+                    if(observation==UsbRecoveryObservation.Restored)Stage("USB kanalı yeniden hazır · mevcut oturum korundu");
+                    if(observation==UsbRecoveryObservation.Expired){await Disconnect(true);Note("USB 60 sn içinde geri gelmedi; mevcut TetherMax oturumu güvenli biçimde kapatıldı.");}
+                } else if(usbAvailability.Observe(present,channels)){await Disconnect(true);Note("USB cihazı/aktarım kanalı iki denetimde yok; yalnızca TetherMax bağlantısı kapatıldı.");}
             }
             if(engine==null&&systemNetwork==null&&!busy){
                 string next=list.Count>0?"USB telefon hazır · bağlantı kapalı":unauthorized?"Telefon bulundu · ADB izni bekleniyor":"Yetkili USB telefonu bulunamadı";
                 if(unauthorized&&list.Count==0&&state.Text!=next)Note("USB hata ayıklama açık olsa da bu bilgisayarın Android RSA izni gerekiyor. Uygulama izinleri veya USB bağlantısını sıfırlamaz.");
                 state.Text=next;
             }
-        }catch(Exception ex){if(log.Text.Length==0)Note(ex.Message);}
+        }catch(Exception ex){
+            // An unavailable ADB inventory alone does not prove a working tunnel
+            // was lost. Once actual USB loss was seen, it must not extend the grace.
+            if(OwnsSession()&&wantsDaily&&!connecting&&inspectedNetwork?.Active==true&&usbSessionRecovery.Pending&&usbSessionRecovery.Observe(Environment.TickCount64,false,false)==UsbRecoveryObservation.Expired){await Disconnect(true);Note("USB onarım süresi doldu; mevcut TetherMax oturumu güvenli biçimde kapatıldı.");}
+            if(log.Text.Length==0)Note(ex.Message);
+        }
         finally{refreshing=false;refreshFinished?.TrySetResult(true);}
     }
     static int FreePort(){var socket=new TcpListener(IPAddress.Loopback,0);socket.Start();int p=((IPEndPoint)socket.LocalEndpoint).Port;socket.Stop();return p;}
@@ -353,7 +396,7 @@ internal sealed partial class Dashboard : Window
     async Task Cleanup(bool preserveDaily=false)
     {
         if(!preserveDaily)wantsDaily=false;
-        usbAvailability.Reset();
+        usbAvailability.Reset();usbSessionRecovery.Reset();
         if(systemNetwork!=null){await systemNetwork.DisposeAsync();systemNetwork=null;}
         session?.Cancel();session?.Dispose();session=null;
         if(engine!=null){try{if(!engine.HasExited){engine.Kill();await engine.WaitForExitAsync();}}catch{}engine.Dispose();engine=null;}
@@ -382,7 +425,7 @@ internal sealed partial class Dashboard : Window
         if(systemNetwork!=null){Stage(systemNetwork.Active?"TetherMax oturumu etkin · durum doğrulaması sürüyor.":"Önceki oturum kurtarılıyor · tamamlanınca yeniden deneyin.");return;}
         if(!automatic)reconnectAttempts=0;
         if(reconnectAttempts>=5){wantsDaily=false;reconnectAttempts=0;Stage("Otomatik denemeler durdu · yeniden Bağlan seçin");return;}
-        connecting=true;userCanceled=false;usbAvailability.Reset();connection.Begin();bool ownsOperation=false;
+        connecting=true;userCanceled=false;usbAvailability.Reset();usbSessionRecovery.Reset();connection.Begin();bool ownsOperation=false;
         session??=new CancellationTokenSource(TimeSpan.FromSeconds(100));
         try {
             Phase(ConnectionPhase.DetectingPhone,"Telefon algılanıyor");

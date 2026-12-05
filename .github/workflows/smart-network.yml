@@ -1,7 +1,7 @@
 name: Smart Network isolated validation
 on:
   push:
-    branches: [codex/ultimate-smart-network-rc13]
+    branches: [codex/ultimate-smart-network-rc13, codex/adaptive-gateway-rc21]
   workflow_dispatch:
 permissions:
   contents: read
@@ -41,6 +41,10 @@ jobs:
           if($LASTEXITCODE){throw 'Game tests failed'}
           dotnet run --project windows/TetherMax.ConnectionTests -c Release
           if($LASTEXITCODE){throw 'Connection tests failed'}
+          dotnet run --project windows/TetherMax.NetworkTests -c Release
+          if($LASTEXITCODE){throw 'Network recovery tests failed'}
+          dotnet run --project windows/TetherMax.HotspotTests -c Release
+          if($LASTEXITCODE){throw 'Hotspot tests failed'}
           dotnet build windows/TetherMax.Desktop -c Release -o build/offline-ui
           if($LASTEXITCODE){throw 'Desktop build failed'}
           & build/offline-ui/TetherMax.exe --ui-self-test

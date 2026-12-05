@@ -18,8 +18,11 @@ public final class TunnelService extends Service {
     private synchronized void available(Network network) {
         if (stopping || !lifecycle.acceptsNetwork() || instance != this) return;
         boolean changed=!network.equals(cellular);
-        if(changed&&relay!=null)relay.clearGamingSession();
+        // Publish the selected Network before advancing measurement epochs.
+        // A dial that already selected the old Network must keep the old epoch.
         cellular = network;
+        if(changed&&relay!=null)relay.clearGamingSession();
+        if(changed)smartLink.reset(relay);
         if(changed)powerHandler.post(()->{if(!stopping&&health!=null)health.registerSignal();});
         if (running()) status = "Hücresel bağlantı hazır; USB istemcisi bekleniyor";
         networkInfo="CELLULAR · Network "+network+" · Bağlantı bilgisi bekleniyor";
@@ -56,6 +59,8 @@ public final class TunnelService extends Service {
     private final ExecutorService acceptor = Executors.newSingleThreadExecutor();
     private volatile Network cellular;
     private volatile Relay relay;
+    private final SmartLinkController smartLink = new SmartLinkController();
+    String smartLinkStatus(){return smartLink.status(relay,cellular!=null);}
     volatile DataShield dataShield;
     private void sampleUsage() {
         DataShield store=dataShield;Relay current=relay;if(store==null||current==null)return;
@@ -120,7 +125,7 @@ public final class TunnelService extends Service {
                 synchronized(TunnelService.this){if(!stopping&&network.equals(cellular))networkInfo="CELLULAR · Network "+network+" · "+properties.getInterfaceName();}
             }
             @Override public void onLost(Network network) {
-                synchronized(TunnelService.this) { if (!stopping && lifecycle.acceptsNetwork() && network.equals(cellular)) { cellular = null;if(relay!=null)relay.clearGamingSession(); status = "Hücresel ağ kesildi; yeniden bağlantı bekleniyor"; networkInfo="Hücresel ağ yok"; } }
+                synchronized(TunnelService.this) { if (!stopping && lifecycle.acceptsNetwork() && network.equals(cellular)) { cellular = null;if(relay!=null)relay.clearGamingSession();smartLink.reset(relay); status = "Hücresel ağ kesildi; yeniden bağlantı bekleniyor"; networkInfo="Hücresel ağ yok"; } }
             }
             @Override public void onUnavailable() { fail("cellular request",new IOException("Cellular unavailable")); }
         };
@@ -144,7 +149,13 @@ public final class TunnelService extends Service {
                         if(!"traffic".equals(value.optString("type")))throw new IOException("invalid host telemetry type");
                         boolean gaming=value.optBoolean("gameFocusActive",false)||"gaming".equals(value.optString("active"));
                         double ceiling=value.getDouble("UploadCeilingMbps");
-                        Relay current=relay;if(current!=null)current.updateGamingSession(gaming,ceiling);
+                        synchronized(TunnelService.this){
+                            Relay current=relay;if(current!=null&&!stopping){
+                                current.updateGamingSession(gaming,ceiling);
+                                Network selected=cellular;ModemHealth currentHealth=health;
+                                smartLink.accept(current,value,selected!=null,selected==null?"":Long.toString(selected.getNetworkHandle()),currentHealth!=null&&currentHealth.reduced);
+                            }
+                        }
                     }catch(org.json.JSONException|IllegalArgumentException invalid){throw new IOException("invalid host gaming telemetry",invalid);}
                 }
                 public boolean encryptedDns(){return true;}

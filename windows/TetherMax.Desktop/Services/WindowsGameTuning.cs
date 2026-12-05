@@ -17,8 +17,8 @@ internal sealed class WindowsGameTuning:IGameTuning {
   var h=OpenProcess(0x1000u|(write?0x200u:0u),false,game.Pid);
   if(h.IsInvalid){int error=Marshal.GetLastWin32Error();h.Dispose();if(error==87)return null;throw new Win32Exception(error);}
   try {
-   if(!GetProcessTimes(h,out long created,out long exited,out _,out _))throw new Win32Exception(Marshal.GetLastWin32Error());
-   if((ulong)created!=game.Started||exited!=0){h.Dispose();return null;}
+   if(!GetProcessTimes(h,out long created,out _,out _,out _))throw new Win32Exception(Marshal.GetLastWin32Error());
+   if((ulong)created!=game.Started||!GameProcessReader.IsRunning(h)){h.Dispose();return null;}
    var path=new StringBuilder(32768);int length=path.Capacity;
    if(!QueryFullProcessImageName(h,0,path,ref length))throw new Win32Exception(Marshal.GetLastWin32Error());
    if(!string.Equals(GameLibrary.Normalize(path.ToString()),GameLibrary.Normalize(game.Path),StringComparison.OrdinalIgnoreCase)){h.Dispose();return null;}

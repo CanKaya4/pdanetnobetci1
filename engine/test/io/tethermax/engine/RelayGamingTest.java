@@ -16,6 +16,7 @@ public final class RelayGamingTest {
     }
     private static Thread daemon(Runnable action){Thread t=new Thread(action);t.setDaemon(true);t.start();return t;}
     public static void main(String[] args)throws Exception {
+      for(boolean adaptive:new boolean[]{false,true}){
         CountDownLatch bulkStarted=new CountDownLatch(1);
         InetAddress loop=InetAddress.getLoopbackAddress();
         try(ServerSocket echo=new ServerSocket(0,10,loop);DatagramSocket udp=new DatagramSocket(new InetSocketAddress(loop,0));ServerSocket local=new ServerSocket(0,10,loop)) {
@@ -26,7 +27,7 @@ public final class RelayGamingTest {
                 public Relay.DatagramFlow udp(String host,int port)throws IOException{if(!"127.0.0.1".equals(host)||port!=udp.getLocalPort())throw new IOException("loopback fixture only");return new Relay.DatagramFlow(new DatagramSocket(new InetSocketAddress(loop,0)),new InetSocketAddress(loop,port));}
             },TOKEN)) {
                 daemon(()->{try{while(!local.isClosed()){final Socket s=local.accept();s.setTcpNoDelay(true);relay.accept(new Relay.Endpoint(){public InputStream input()throws IOException{return s.getInputStream();}public OutputStream output()throws IOException{return s.getOutputStream();}public void shutdownOutput()throws IOException{s.shutdownOutput();}public void setReadTimeout(int millis)throws IOException{s.setSoTimeout(millis);}public void close()throws IOException{s.close();}});}}catch(IOException ignored){}});
-                relay.updateGamingSession(true,.1);
+                if(adaptive)relay.updateAdaptiveUpload(.1,8000);else relay.updateGamingSession(true,.1);
                 try(Socket bulk=open(local,1,echo.getLocalPort());Socket latency=open(local,2,udp.getLocalPort())) {
                     byte[] payload=new byte[32768];new java.util.Random(42).nextBytes(payload);
                     CompletableFuture<byte[]> received=new CompletableFuture<>();
@@ -37,10 +38,11 @@ public final class RelayGamingTest {
                     check(!received.isDone(),"UDP waited behind the entire bulk transfer");
                     check(Arrays.equals(payload,received.get(6,TimeUnit.SECONDS)),"TCP byte integrity");
                     check(relay.gamingStatus().contains("bekletilen yazma"),"pacing telemetry missing");
-                    relay.clearGamingSession();check(!relay.gamingActive(),"lease clear");
+                    relay.clearGamingSession();check(!relay.gamingActive()&&relay.adaptiveUploadMbps()==0,"lease clear");
                 }
             }
         }
-        System.out.println("PASS real loopback: paced bulk TCP integrity, concurrent 0/32/1200-byte UDP isolation, live lease release; synthetic cap only");
+      }
+        System.out.println("PASS real loopback: gaming/adaptive bulk TCP integrity, concurrent 0/32/1200-byte UDP isolation, live lease release; synthetic caps only");
     }
 }

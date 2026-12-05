@@ -1,9 +1,11 @@
 using TetherMax.Network;
+using Windows.Networking.NetworkOperators;
 
 static class SharingChecks
 {
     public static void Run(Plan p)
     {
+        BandChecks();
         string healthChecks="[{\"name\":\"windows-https-no-proxy\",\"passed\":true},{\"name\":\"windows-system-dns\",\"passed\":true},{\"name\":\"windows-direct-udp-dns\",\"passed\":true}]";
         using(var health=System.Text.Json.JsonDocument.Parse("{\"checks\":"+healthChecks+",\"adapterGuid\":\""+p.AdapterGuid+"\",\"adapterBytes\":{\"sent\":10,\"received\":20}}"))OwnedSharing.ValidateSource(health.RootElement,p);
         using(var foreign=System.Text.Json.JsonDocument.Parse("{\"checks\":"+healthChecks+",\"adapterGuid\":\""+Guid.NewGuid()+"\",\"adapterBytes\":{\"sent\":10,\"received\":20}}")) {
@@ -39,6 +41,32 @@ function Set-NetIPInterface {param($InterfaceIndex,$AddressFamily,$Dhcp) $script
 function Set-DnsClientServerAddress {param($InterfaceIndex,$ServerAddresses,[switch]$ResetServerAddresses) $script:events.Add('restore-dns')}
 """.Replace("PUBLIC",p.AdapterGuid.ToString()).Replace("PRIVATE",s.PrivateGuid.ToString()).Replace("FOREIGN",Guid.NewGuid().ToString());
         string start=OwnedSharing.StartScript(p,s),stop=OwnedSharing.StopScript(p,s);
+        string readiness=OwnedSharing.ReadinessScript(p,s);
+        var ready=System.Text.Json.JsonSerializer.Deserialize<OwnedSharing.Readiness>(NativeBackend.PowerShell(fixture+start+";"+readiness))!;
+        if(!ready.Ready||ready.Error!=null)throw new Exception("Exact owned ICS pair and gateway not recognized");
+        var noPublic=System.Text.Json.JsonSerializer.Deserialize<OwnedSharing.Readiness>(NativeBackend.PowerShell(fixture+start+";$public.SharingEnabled=$false;"+readiness))!;
+        if(noPublic.Ready||noPublic.PublicSource||noPublic.Error==null)throw new Exception("Radio-only sharing was accepted as Internet ready");
+        var noGateway=System.Text.Json.JsonSerializer.Deserialize<OwnedSharing.Readiness>(NativeBackend.PowerShell(fixture+start+";$script:addresses.Clear();"+readiness))!;
+        if(noGateway.Ready||noGateway.Gateway||noGateway.Error==null)throw new Exception("Missing private gateway was accepted");
+        var wrongRole=System.Text.Json.JsonSerializer.Deserialize<OwnedSharing.Readiness>(NativeBackend.PowerShell(fixture+start+";$private.SharingConnectionType=0;"+readiness))!;
+        if(wrongRole.Ready||wrongRole.PrivateNetwork)throw new Exception("Wrong private ICS role was accepted");
+        Console.WriteLine("PASS sharing readiness observes exact public/private ICS roles and gateway; radio alone cannot certify Internet; mocked COM only");
+        string stopPair=OwnedSharing.StopPairScript(p,s);
+        NativeBackend.PowerShell(fixture+start+";$script:events.Clear();"+stopPair+stopPair+"if(($script:events -join ',') -ne 'disable1,disable0'){throw 'Native completed ICS pair cleanup changed addresses or repeated mutation'}");
+        NativeBackend.PowerShell(fixture+start+";$foreign.SharingEnabled=$true;$foreign.SharingConnectionType=0;$script:events.Clear();try{"+stopPair+"throw 'Foreign share accepted'}catch{if($_.Exception.Message -notlike '*Foreign ICS configuration*'){throw}};if($script:events.Count){throw 'Native pair cleanup changed foreign sharing'}");
+        Console.WriteLine("PASS completed native ICS pair cleanup is private-before-public, idempotent, refuses foreign roles and leaves native IP/DNS untouched");
+        string verify=NativeMobileHotspot.VerifyStoppedScript(s.PrivateGuid);
+        NativeBackend.PowerShell(fixture+"function Get-NetAdapter {param([switch]$IncludeHidden)};"+verify);
+        NativeBackend.PowerShell(fixture+"function Get-NetAdapter {param([switch]$IncludeHidden) [pscustomobject]@{InterfaceGuid='"+s.PrivateGuid+"';Status='Disconnected'}};"+verify);
+        NativeBackend.PowerShell(fixture+"try{"+verify+"throw 'Active hotspot accepted'}catch{if($_.Exception.Message -notlike '*Hotspot still active*'){throw}}");
+        NativeBackend.PowerShell(fixture+"function Get-NetAdapter {param([switch]$IncludeHidden)};$foreign.SharingEnabled=$true;try{"+verify+"throw 'Live ICS accepted'}catch{if($_.Exception.Message -notlike '*ICS still enabled*'){throw}}");
+        Console.WriteLine("PASS source-profile loss recovery requires ICS off and exact private link absent/down; active hotspot or foreign ICS keeps guard");
+        string orphan=NativeMobileHotspot.StopOrphanedScript(p,s with{NativeManaged=true});
+        string nativeAdapter="function Get-NetAdapter {param([switch]$IncludeHidden) [pscustomobject]@{InterfaceGuid='"+s.PrivateGuid+"';Status=$(if($private.SharingEnabled){'Up'}else{'Disconnected'})}};";
+        NativeBackend.PowerShell(fixture+start+";$script:events.Clear();"+nativeAdapter+orphan+"if(($script:events -join ',') -ne 'disable1,disable0'){throw 'Owned orphan shutdown order incorrect'};"+orphan);
+        NativeBackend.PowerShell(fixture+start+";$foreign.SharingEnabled=$true;$foreign.SharingConnectionType=0;$script:events.Clear();"+nativeAdapter+"try{"+orphan+"throw 'Foreign ICS accepted'}catch{if($_.Exception.Message -notlike '*Foreign ICS configuration*'){throw}};if($script:events.Count -or !$private.SharingEnabled -or !$public.SharingEnabled){throw 'Foreign conflict caused mutation'}");
+        NativeBackend.PowerShell(fixture+"$private.SharingEnabled=$true;$private.SharingConnectionType=0;"+nativeAdapter+"try{"+orphan+"throw 'Wrong role accepted'}catch{if($_.Exception.Message -notlike '*Foreign ICS configuration*'){throw}};if($script:events.Count){throw 'Wrong role was disabled'}");
+        Console.WriteLine("PASS missing-source native hotspot recovery disables only owned ICS pair private-before-public, waits for link down, retries idempotently and rejects foreign/wrong-role sharing before mutation");
         NativeBackend.PowerShell(fixture+start+";"+stop+";if($public.SharingEnabled -or $private.SharingEnabled){throw 'ICS left enabled'};if(($script:events -join ',') -ne 'enable0,enable1,disable1,disable0,remove-192.168.137.1,restore-dhcp,restore-dns'){throw ($script:events -join ',')};if($script:addresses.Count -ne 1 -or $script:addresses[0].IPAddress -ne '192.168.5.1'){throw 'Original IP not preserved'}");
         NativeBackend.PowerShell(fixture+"$script:failPrivate=$true;try{"+start+";throw 'Expected failure'}catch{if($_.Exception.Message -notlike '*injected private activation failure*'){throw}};"+stop+";if($public.SharingEnabled -or $private.SharingEnabled){throw 'Partial activation leaked'}");
         NativeBackend.PowerShell(fixture+start+";$foreign.SharingEnabled=$true;$foreign.SharingConnectionType=0;$count=$script:events.Count;try{"+stop+";throw 'Foreign sharing accepted'}catch{if($_.Exception.Message -notlike '*ICS configuration changed*'){throw}};if($script:events.Count -ne $count -or !$foreign.SharingEnabled){throw 'Foreign sharing mutated'}");
@@ -66,5 +94,24 @@ function Remove-NetFirewallRule {param([Parameter(ValueFromPipeline=$true)]$Inpu
         Console.WriteLine("PASS hotspot-only temporary DNS/web firewall rules: idempotent startup and owned cleanup; mocked cmdlets only");
         bool rejected=false;try{(s with{Addresses=new[]{new SharingAddress("1.2.3.4';throw 'injection",24)}}).Validate(p);}catch(IOException){rejected=true;}if(!rejected)throw new Exception("Untrusted saved address accepted");
         Console.WriteLine("PASS ICS lifecycle: private-before-public shutdown, DHCP/IP restoration, partial activation rollback, foreign-sharing refusal and journal input validation; mocked COM only");
+    }
+
+    static void BandChecks(){
+        var fast=TetheringWiFiBand.FiveGigahertz;var compatible=TetheringWiFiBand.TwoPointFourGigahertz;
+        List<TetheringWiFiBand> attempts=new();
+        bool Both(TetheringWiFiBand b){attempts.Add(b);return true;}
+        bool Legacy(TetheringWiFiBand b){attempts.Add(b);return b==compatible;}
+        if(NativeMobileHotspot.SelectBand(1,true,Both)!=fast||!attempts.SequenceEqual(new[]{fast}))throw new Exception("Fast preference did not pick supported 5 GHz directly");
+        attempts.Clear();if(NativeMobileHotspot.SelectBand(1,true,Legacy)!=compatible||!attempts.SequenceEqual(new[]{fast,compatible}))throw new Exception("Fast preference did not fall back to supported 2.4 GHz");
+        attempts.Clear();if(NativeMobileHotspot.SelectBand(1,false,Both)!=compatible||!attempts.SequenceEqual(new[]{compatible}))throw new Exception("Saved 2.4 GHz preference was changed");
+        attempts.Clear();bool failed=false;try{NativeMobileHotspot.SelectBand(2,false,Legacy);}catch(IOException){failed=true;}
+        if(!failed||!attempts.SequenceEqual(new[]{fast}))throw new Exception("Strict 5 GHz preference fell back unexpectedly");
+        var restriction=(TetheringOperationStatus)10;var interference=(TetheringOperationStatus)11;
+        if(!NativeMobileHotspot.CanRetryBand(true,fast,restriction,TetheringOperationalState.Off)||
+           !NativeMobileHotspot.CanRetryBand(true,fast,interference,TetheringOperationalState.Off)||
+           NativeMobileHotspot.CanRetryBand(false,fast,restriction,TetheringOperationalState.Off)||
+           NativeMobileHotspot.CanRetryBand(true,fast,interference,TetheringOperationalState.On)||
+           NativeMobileHotspot.CanRetryBand(true,fast,TetheringOperationStatus.NetworkLimitedConnectivity,TetheringOperationalState.Off))throw new Exception("Unsafe runtime band fallback policy");
+        Console.WriteLine("PASS hotspot band preference: 5 GHz when supported, 2.4 GHz fallback only by opt-in and compatible radio failure; existing selections preserved");
     }
 }

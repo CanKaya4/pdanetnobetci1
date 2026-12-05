@@ -3,14 +3,21 @@ using Windows.Networking.Connectivity;
 using Windows.Networking.NetworkOperators;
 namespace TetherMax.Network;
 
-// Mobile Hotspot owns NAT/DHCP. Never call EnableSharing over its live session.
+// Mobile Hotspot owns the radio and normally NAT/DHCP. OwnedSharing preserves a
+// valid pair and can complete only its journaled DHCP-only/orphaned pair.
 // Its durable intent is recovered by the same guardian as the Wintun source.
 public static class NativeMobileHotspot {
- public sealed record Request(string Ssid,string Password,int Band);
+ sealed class SourceUnavailableException : IOException {
+  public SourceUnavailableException():base("Doğrulanmış Wintun bağlantı profili bulunamadı. USB bağlantısını yeniden kurun."){}
+ }
+ public static bool IsTransientObservation(Exception error)=>error is SourceUnavailableException;
+ public sealed record Request(string Ssid,string Password,int Band,bool PreferFast=false);
+ public sealed record Started(Guid Adapter,int Band);
  sealed record Ownership(Guid Source,string Ssid,int Band,bool TimeoutWasEnabled=false);
  static NetworkOperatorTetheringManager Manager(Plan p) {
   var profiles=NetworkInformation.GetConnectionProfiles().Where(c=>c.NetworkAdapter?.NetworkAdapterId==p.AdapterGuid).ToArray();
-  if(profiles.Length!=1)throw new IOException("Doğrulanmış Wintun bağlantı profili bulunamadı. USB bağlantısını yeniden kurun.");
+  if(profiles.Length==0)throw new SourceUnavailableException();
+  if(profiles.Length!=1)throw new IOException("Wintun bağlantı profili belirsiz; ağ koruması tutuldu.");
   var capability=NetworkOperatorTetheringManager.GetTetheringCapabilityFromConnectionProfile(profiles[0]);
   if(capability!=TetheringCapability.Enabled)throw new IOException("Windows hotspot kullanılamıyor: "+capability);
   return NetworkOperatorTetheringManager.CreateFromConnectionProfile(profiles[0]);
@@ -24,7 +31,20 @@ public static class NativeMobileHotspot {
   var c=m.GetCurrentAccessPointConfiguration();
   if(c.Ssid!=o.Ssid||(int)c.Band!=o.Band)throw new IOException("Hotspot configuration changed; recovery guard retained");
  }
- public static Guid Start(Journal j,Plan p,Request request,NativeBackend backend) {
+ public static TetheringWiFiBand SelectBand(int band,bool preferFast,Func<TetheringWiFiBand,bool> supported) {
+  if(band is <0 or >2 || (preferFast&&band!=1))throw new IOException("Geçersiz Wi-Fi bandı.");
+  if(preferFast&&supported(TetheringWiFiBand.FiveGigahertz))return TetheringWiFiBand.FiveGigahertz;
+  var requested=(TetheringWiFiBand)band;
+  if(supported(requested))return requested;
+  throw new IOException("Seçilen Wi-Fi bandı bu adaptörde desteklenmiyor.");
+ }
+ // The 19041 projection predates these documented WinRT ABI values.
+ const TetheringOperationStatus RadioRestriction=(TetheringOperationStatus)10,BandInterference=(TetheringOperationStatus)11;
+ public static bool CanRetryBand(bool preferFast,TetheringWiFiBand band,TetheringOperationStatus status,TetheringOperationalState state) =>
+  preferFast&&band==TetheringWiFiBand.FiveGigahertz&&state==TetheringOperationalState.Off&&
+  status is RadioRestriction or BandInterference;
+
+ public static Started Start(Journal j,Plan p,Request request,NativeBackend backend) {
   p.Validate();
   if(j.Completed||!ProcessIdentity.Alive(p.GuardianPid,p.GuardianStart)||!ProcessIdentity.Alive(p.WorkerPid,p.WorkerStart))throw new IOException("Etkin USB oturumu yok.");
   using(var h=JsonDocument.Parse(j.ReadPublished("windows-connectivity.json")))OwnedSharing.ValidateSource(h.RootElement,p);
@@ -32,22 +52,32 @@ public static class NativeMobileHotspot {
   var previous=OwnedSharing.Read(j,p);if(previous!=null&&!previous.NativeManaged)throw new IOException("Yeni hotspot sağlayıcısı için USB bağlantısını yeniden kurun.");
   var m=Manager(p);
   if(m.TetheringOperationalState!=TetheringOperationalState.Off)throw new IOException("Başka bir hotspot açık. Önce onu durdurun.");
-  NativeBackend.PowerShell(OwnedSharing.Connections+"if(@($connections|Where-Object {$m.INetSharingConfigurationForINetConnection($_).SharingEnabled}).Count){throw 'Existing ICS configuration must not be replaced'}");
-  var config=new NetworkOperatorTetheringAccessPointConfiguration{Ssid=request.Ssid,Passphrase=request.Password,Band=(TetheringWiFiBand)request.Band};
-  if(!config.IsBandSupportedAsync(config.Band).AsTask().GetAwaiter().GetResult())throw new IOException("Seçilen Wi-Fi bandı bu adaptörde desteklenmiyor.");
-  var o=new Ownership(p.AdapterGuid,request.Ssid,request.Band,NetworkOperatorTetheringManager.IsNoConnectionsTimeoutEnabled());
-  string staged="mobile-hotspot-"+Guid.NewGuid().ToString("N")+".json";
-  j.WriteNew(staged,JsonSerializer.Serialize(o));File.Move(j.PathFor(staged),j.PathFor("mobile-hotspot.json"),true);
-  File.Delete(j.PathFor("sharing-disabled"));
+  void RequireNoExistingShare()=>NativeBackend.PowerShell(OwnedSharing.Connections+"if(@($connections|Where-Object {$m.INetSharingConfigurationForINetConnection($_).SharingEnabled}).Count){throw 'Existing ICS configuration must not be replaced'}");
+  RequireNoExistingShare();
+  var config=new NetworkOperatorTetheringAccessPointConfiguration{Ssid=request.Ssid,Passphrase=request.Password};
+  bool Supported(TetheringWiFiBand band)=>config.IsBandSupportedAsync(band).AsTask().GetAwaiter().GetResult();
+  config.Band=SelectBand(request.Band,request.PreferFast,Supported);
+  var o=new Ownership(p.AdapterGuid,request.Ssid,(int)config.Band,NetworkOperatorTetheringManager.IsNoConnectionsTimeoutEnabled());
+  void RecordIntent() {
+   string staged="mobile-hotspot-"+Guid.NewGuid().ToString("N")+".json";
+   j.WriteNew(staged,JsonSerializer.Serialize(o));File.Move(j.PathFor(staged),j.PathFor("mobile-hotspot.json"),true);
+  }
+  RecordIntent();File.Delete(j.PathFor("sharing-disabled"));
   try {
    if(o.TimeoutWasEnabled)NetworkOperatorTetheringManager.DisableNoConnectionsTimeout();
-   m.ConfigureAccessPointAsync(config).AsTask().GetAwaiter().GetResult();Match(m,o);
-   var result=m.StartTetheringAsync().AsTask().GetAwaiter().GetResult();
+   NetworkOperatorTetheringOperationResult Attempt(){m.ConfigureAccessPointAsync(config).AsTask().GetAwaiter().GetResult();Match(m,o);return m.StartTetheringAsync().AsTask().GetAwaiter().GetResult();}
+   var result=Attempt();
+   if(CanRetryBand(request.PreferFast,config.Band,result.Status,m.TetheringOperationalState)&&Supported(TetheringWiFiBand.TwoPointFourGigahertz)) {
+    // Retry only when Windows confirms that no hotspot is running and the
+    // failure concerns the radio band. Persist the new intent before applying it.
+    RequireNoExistingShare();
+    config.Band=TetheringWiFiBand.TwoPointFourGigahertz;o=o with{Band=(int)config.Band};RecordIntent();result=Attempt();
+   }
    if(result.Status!=TetheringOperationStatus.Success)throw new IOException("Windows hotspot başlatılamadı: "+result.Status+" "+result.AdditionalErrorMessage);
    Observe(j,p);
    string json=NativeBackend.PowerShell("$until=[DateTime]::UtcNow.AddSeconds(15);do{$a=@(Get-NetAdapter -IncludeHidden|Where-Object {$_.InterfaceDescription -like '*Wi-Fi Direct*' -and $_.Status -eq 'Up'});if($a.Count -eq 1){break};Start-Sleep -Milliseconds 250}while([DateTime]::UtcNow -lt $until);if($a.Count -ne 1){throw 'Hotspot adapter not ready'};([guid]$a[0].InterfaceGuid).ToString('D')");
    Guid adapter=Guid.Parse(json.Trim());
-   OwnedSharing.Start(j,p,adapter,backend,true);return adapter;
+   OwnedSharing.Start(j,p,adapter,backend,true);return new(adapter,o.Band);
   }catch{OwnedSharing.Stop(j,p,backend);throw;}
  }
  public static void Observe(Journal j,Plan p) {
@@ -60,8 +90,37 @@ public static class NativeMobileHotspot {
   return peers.Select(c=>{string key=c.MacAddress.Replace(":","").Replace("-","").ToUpperInvariant();return (object)new{mac=c.MacAddress,names=c.HostNames.Select(h=>h.CanonicalName).Concat(neighbors.TryGetValue(key,out var ips)?ips:Array.Empty<string>()).Distinct().ToArray()};}).ToArray();
  }
 
+ public static string VerifyStoppedScript(Guid privateGuid) {
+  if(privateGuid==Guid.Empty)throw new IOException("Owned hotspot identity required");
+  return OwnedSharing.Connections+"if(@($connections|Where-Object {$m.INetSharingConfigurationForINetConnection($_).SharingEnabled}).Count){throw 'ICS still enabled; guard retained'};"+
+   "$a=@(Get-NetAdapter -IncludeHidden|Where-Object {[guid]$_.InterfaceGuid -eq [guid]'"+privateGuid+"'});if($a.Count -gt 1 -or @($a|Where-Object {$_.Status -eq 'Up'}).Count){throw 'Hotspot still active; guard retained'};";
+ }
+ public static string StopOrphanedScript(Plan p,SharingState s) {
+  s.Validate(p);
+  if(!s.NativeManaged)throw new IOException("Native hotspot ownership required");
+  // The original source profile may be gone. Match BOTH interface identity
+  // and ICS role before disabling anything; never adopt another live share.
+  return OwnedSharing.Connections+
+   "foreach($c in $connections){$cfg=$m.INetSharingConfigurationForINetConnection($c);if(!$cfg.SharingEnabled){continue};$g=[guid]$m.NetConnectionProps($c).Guid;"+
+   "if(($g -eq [guid]'"+p.AdapterGuid+"' -and $cfg.SharingConnectionType -eq 0) -or ($g -eq [guid]'"+s.PrivateGuid+"' -and $cfg.SharingConnectionType -eq 1)){continue};throw 'Foreign ICS configuration; guard retained'};"+
+   "foreach($id in @('"+s.PrivateGuid+"','"+p.AdapterGuid+"')){foreach($c in $connections){if([guid]$m.NetConnectionProps($c).Guid -eq [guid]$id){$cfg=$m.INetSharingConfigurationForINetConnection($c);if($cfg.SharingEnabled){$cfg.DisableSharing()}}}};"+
+   "$until=[DateTime]::UtcNow.AddSeconds(5);do{$a=@(Get-NetAdapter -IncludeHidden|Where-Object {[guid]$_.InterfaceGuid -eq [guid]'"+s.PrivateGuid+"'});if(!@($a|Where-Object {$_.Status -eq 'Up'}).Count){break};Start-Sleep -Milliseconds 100}while([DateTime]::UtcNow -lt $until);"+
+   VerifyStoppedScript(s.PrivateGuid);
+ }
  public static void Stop(Journal j,Plan p) {
-  var o=Read(j,p);if(o==null)return;var m=Manager(p);
+  var o=Read(j,p);if(o==null)return;
+  NetworkOperatorTetheringManager m;
+  try{m=Manager(p);}
+  catch(SourceUnavailableException){
+   // A dead worker removes its Wintun/NLA profile. Windows may already have
+   // stopped the associated hotspot, so the missing source is not itself proof
+   // that cleanup failed. Require both ICS off and the exact private link down.
+   var s=OwnedSharing.Read(j,p);
+   if(s==null||!s.NativeManaged)throw;
+   new NativeBackend(j).SharingCommands(StopOrphanedScript(p,s),false);
+   if(o.TimeoutWasEnabled)NetworkOperatorTetheringManager.EnableNoConnectionsTimeout();
+   return;
+  }
   if(m.TetheringOperationalState==TetheringOperationalState.Off){if(o.TimeoutWasEnabled)NetworkOperatorTetheringManager.EnableNoConnectionsTimeout();return;}
   Match(m,o);var result=m.StopTetheringAsync().AsTask().GetAwaiter().GetResult();
   if(result.Status!=TetheringOperationStatus.Success||m.TetheringOperationalState!=TetheringOperationalState.Off)throw new IOException("Windows hotspot durdurulamadı: "+result.Status);

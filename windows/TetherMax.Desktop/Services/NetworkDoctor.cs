@@ -9,9 +9,11 @@ internal static class NetworkDoctor {
            (network.GetString()??"").Contains("UNAVAILABLE",StringComparison.OrdinalIgnoreCase))
             lines.Add("Telefon hücresel ağın kullanılamadığını bildiriyor. Sinyal, veri izni ve telefon ağ durumunu kontrol edin.");
         if(Number(data,"QueryRTTMs")==null)
-            lines.Add("Güncel DNS gidiş-dönüş ölçümü yok. Ölçüm kapalı veya yanıt alınamıyor olabilir; bu tek başına DNS arızası kanıtı değildir.");
+            lines.Add("Güncel yol gecikmesi ölçümü yok. Ölçüm kapalı veya hedefler yanıt vermiyor olabilir; bu tek başına bağlantı arızası kanıtı değildir.");
         if(Number(data,"ProbeSamples")>=20&&Number(data,"ProbeLossPercent")>=10)
-            lines.Add("DNS denemelerinde yanıtsızlık var. USB, hücresel ağ veya DNS hizmetini ayırmak için mevcut İnternet / ağ yolu testlerini kullanın.");
+            lines.Add("Yol ölçümlerinde yanıtsızlık var. USB, hücresel ağ ve ölçüm hedeflerini ayırmak için mevcut İnternet / ağ yolu testlerini kullanın.");
+        if(data.TryGetProperty("active",out var mode)&&mode.GetString()=="maximum")
+            lines.Add("Maksimum Hız profilinde adaptif ping koruması kapalı. Oyun için Otomatik veya Oyun profilini seçin.");
         if(Number(data,"QueueP95Ms")>20)
             lines.Add("TetherMax kuyruğunda bekleme gözlendi. Aktarım yükünü ve hız tavanını kontrol edin; bu ölçüm oyun pingi değildir.");
         if(Number(data,"OverlimitDrops")>0)

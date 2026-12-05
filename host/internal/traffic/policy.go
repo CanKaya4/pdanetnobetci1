@@ -9,7 +9,6 @@ import (
 	"math"
 	"slices"
 	"sort"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -65,6 +64,8 @@ func (s Settings) Validate() error {
 }
 
 type Snapshot struct {
+	AdaptiveState                          string      `json:"adaptiveState"`
+	AdaptiveController                     string      `json:"adaptiveController"`
 	SessionID                              string      `json:"sessionId"`
 	Sequence                               uint64      `json:"sequence"`
 	HostUsage                              []HostUsage `json:"hostUsage,omitempty"`
@@ -86,6 +87,14 @@ type Snapshot struct {
 	UploadCeilingMbps, DownloadCeilingMbps float64
 	QueryRTTMs, JitterMs, ProbeLossPercent *float64
 	ProbeSamples                           int
+	ProbeMetric                            string   `json:"probeMetric"`
+	PathQueueDelayMs                       *float64 `json:"pathQueueDelayMs,omitempty"`
+	PathDelayLowerBound                    bool     `json:"pathDelayLowerBound,omitempty"`
+	PathMeasurementValid                   bool     `json:"pathMeasurementValid"`
+	PathMeasurementAgeMs                   *float64 `json:"pathMeasurementAgeMs,omitempty"`
+	PathMeasurementSequence                uint64   `json:"pathMeasurementSequence"`
+	RelayUploadPendingBytes                uint64   `json:"relayUploadPendingBytes,omitempty"`
+	RelayUploadWriteStallMs                float64  `json:"relayUploadWriteStallMs,omitempty"`
 	QueueP50Ms, QueueP95Ms, QueueP99Ms     float64
 	ActiveFlows, Pending                   int
 	Served, Rejected                       uint64
@@ -111,23 +120,38 @@ type Manager struct {
 	games                      []string
 	shared                     int
 	upRate, downRate           float64
-	observations               []observation
-	lastRTT, jitter            float64
-	lastSuccess                time.Time
-	high, low                  int
-	highUp, highDown           int
-	lastAdjustment             time.Time
-	sampleAt                   time.Time
-	sampleUp, sampleDown       uint64
-	up, down                   *scheduler
-	next                       uint64
-	active                     int
-	upBytes, downBytes         uint64
-	lastUp, lastDown           uint64
-	lastSnapshot               time.Time
-	waits                      [512]float64
-	waitCount                  int
-	served, rejected           uint64
+	// Auto's work/video learning is independent of game-only calibration.
+	autoUpRate, autoDownRate float64
+	rateGuards               [2][2]rateGuard
+	autoUpIdle, autoDownIdle time.Time
+	observations             []observation
+	lastRTT, jitter          float64
+	lastSuccess              time.Time
+	highUp, highDown         int
+	lowUp, lowDown           int
+	measurementEpoch         uint64
+	observationMode          Mode
+	pathHistory              map[string][]pathObservation
+	pathDelay                float64
+	pathMeasured             bool
+	pathLowerBound           bool
+	pathAt                   time.Time
+	pathSequence             uint64
+	relayPressureAt          time.Time
+	relayPendingUploadBytes  uint64
+	relayWriteStall          time.Duration
+	lastAdjustment           time.Time
+	sampleAt                 time.Time
+	sampleUp, sampleDown     uint64
+	up, down                 *scheduler
+	next                     uint64
+	active                   int
+	upBytes, downBytes       uint64
+	lastUp, lastDown         uint64
+	lastSnapshot             time.Time
+	waits                    [512]float64
+	waitCount                int
+	served, rejected         uint64
 }
 
 func New(s Settings) (*Manager, error) {
@@ -143,11 +167,14 @@ func New(s Settings) (*Manager, error) {
 	return m, nil
 }
 func (m *Manager) resetRates() {
+	m.rateGuards = [2][2]rateGuard{}
 	m.upRate = m.settings.UploadMbps
 	m.downRate = m.settings.DownloadMbps
-	m.high = 0
+	m.autoUpRate, m.autoDownRate = m.upRate, m.downRate
+	m.autoUpIdle, m.autoDownIdle = time.Time{}, time.Time{}
 	m.highUp, m.highDown = 0, 0
-	m.low = 0
+	m.lowUp, m.lowDown = 0, 0
+	m.measurementEpoch++
 	m.lastAdjustment = time.Time{}
 	m.sampleAt = time.Now()
 	m.sampleUp = m.upBytes
@@ -158,12 +185,15 @@ func (m *Manager) Configure(s Settings) error {
 		return err
 	}
 	m.mu.Lock()
-	changed := m.settings.Mode != s.Mode || m.settings.UploadMbps != s.UploadMbps || m.settings.DownloadMbps != s.DownloadMbps || m.settings.Adaptive != s.Adaptive || m.settings.DNSProfile != s.DNSProfile
+	changed := m.settings.UploadMbps != s.UploadMbps || m.settings.DownloadMbps != s.DownloadMbps || m.settings.Adaptive != s.Adaptive
+	modeChanged := m.settings.Mode != s.Mode
 	s.Focus = cloneFocus(s.Focus)
 	m.configureFocus(s.Focus)
 	m.settings = s
 	if changed {
 		m.resetRates()
+	} else if modeChanged {
+		m.highUp, m.highDown, m.lowUp, m.lowDown = 0, 0, 0, 0
 	}
 	m.mu.Unlock()
 	m.up.wake()
@@ -181,25 +211,13 @@ func (m *Manager) SetGames(names []string) {
 	m.mu.Unlock()
 	m.up.wake()
 	m.down.wake()
-}
-func DetectGames(names []string) []string {
-	known := map[string]string{"valorant-win64-shipping.exe": "Valorant", "valorant.exe": "Valorant", "project8.exe": "Deadlock", "genshinimpact.exe": "Genshin Impact", "yuanshen.exe": "Genshin Impact"}
-	seen := map[string]bool{}
-	out := []string{}
-	for _, name := range names {
-		if game, ok := known[strings.ToLower(name)]; ok && !seen[game] {
-			seen[game] = true
-			out = append(out, game)
-		}
-	}
-	sort.Strings(out)
-	return out
+	m.wakePackets()
 }
 func (m *Manager) activeMode() Mode {
 	if m.settings.Mode != Auto {
 		return m.settings.Mode
 	}
-	if len(m.games) > 0 {
+	if len(m.games) > 0 || m.hasVerifiedGame() {
 		return Gaming
 	}
 	if m.shared > 0 {
@@ -218,10 +236,7 @@ func weight(mode Mode, class Class) float64 {
 		return .5
 	}
 	if class == Interactive {
-		if mode == Gaming {
-			return 6
-		}
-		return 3
+		return 6
 	}
 	if class == Shared {
 		if mode == Streaming {
@@ -237,17 +252,8 @@ func weight(mode Mode, class Class) float64 {
 func (m *Manager) policy(down bool, class Class) (float64, float64, int) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	rate := m.upRate
-	if down {
-		rate = m.downRate
-	}
+	rate := m.effectiveRate(down)
 	mode := m.activeMode()
-	if mode == Maximum {
-		rate = m.settings.UploadMbps
-		if down {
-			rate = m.settings.DownloadMbps
-		}
-	}
 	chunk := 1200
 	if mode == Maximum {
 		chunk = 16384
@@ -255,6 +261,43 @@ func (m *Manager) policy(down bool, class Class) (float64, float64, int) {
 		chunk = 4096
 	}
 	return rate * 1e6 / 8, weight(mode, class), chunk
+}
+
+// Caller holds m.mu. Auto releases the calibrated and learned game limits as
+// soon as the real match ends. Explicit user ceilings remain authoritative.
+func (m *Manager) effectiveRate(down bool) float64 {
+	return m.effectiveRateAt(down, time.Now())
+}
+
+func (m *Manager) effectiveRateAt(down bool, now time.Time) float64 {
+	m.expireRate(down, now)
+	rate, ceiling := m.upRate, m.settings.UploadMbps
+	if down {
+		rate, ceiling = m.downRate, m.settings.DownloadMbps
+	}
+	mode := m.activeMode()
+	if mode == Maximum {
+		return ceiling
+	}
+	if m.settings.Mode == Auto && mode != Gaming {
+		rate = m.autoUpRate
+		if down {
+			rate = m.autoDownRate
+		}
+	}
+	if mode == Gaming && m.settings.Focus != nil && (m.settings.Focus.Enabled || m.settings.Mode == Gaming) {
+		game := m.settings.Focus.GameUploadMbps
+		if down {
+			game = m.settings.Focus.GameDownloadMbps
+		}
+		if game > 0 && (rate == 0 || game < rate) {
+			rate = game
+		}
+	}
+	if ceiling > 0 && (rate == 0 || ceiling < rate) {
+		rate = ceiling
+	}
+	return rate
 }
 func (m *Manager) recordWait(d time.Duration) {
 	m.mu.Lock()
@@ -280,31 +323,72 @@ func (m *Manager) rejectedRequest() { m.mu.Lock(); m.rejected++; m.mu.Unlock() }
 func (m *Manager) Observe(now time.Time, rtt time.Duration, ok bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.observe(now, rtt, ok)
+}
+
+func (m *Manager) MeasurementEpoch() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.measurementEpoch
+}
+
+// Ignore a transaction that straddled a settings change or mobile handoff.
+func (m *Manager) ObserveCurrent(epoch uint64, now time.Time, rtt time.Duration, ok bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.measurementEpoch == epoch {
+		m.observe(now, rtt, ok)
+	}
+}
+
+// ObserveRelayPressure records only phone TCP socket-write pressure. The caller
+// must verify the authenticated relay's tcp-socket-acceptance metric marker;
+// this is not a modem queue or remote acknowledgement measurement. Old network
+// epochs, stale records and unbounded values never acquire authority.
+func (m *Manager) ObserveRelayPressure(epoch uint64, now time.Time, pendingUploadBytes uint64, writeStall time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if epoch != m.measurementEpoch || now.Before(m.relayPressureAt) || pendingUploadBytes > 1<<30 || writeStall < 0 || writeStall > 30*time.Second {
+		return
+	}
+	m.relayPressureAt, m.relayPendingUploadBytes, m.relayWriteStall = now, pendingUploadBytes, writeStall
+}
+
+func (m *Manager) observe(now time.Time, rtt time.Duration, ok bool) {
+	m.observeSample(now, rtt, ok, 0, true)
+}
+
+func (m *Manager) observeSample(now time.Time, rtt time.Duration, ok bool, pathBaseline time.Duration, adjust bool) {
 	// Invalid or out-of-order samples must not consume the byte measurement
 	// window or combine congestion evidence across an outage.
 	if now.Before(m.sampleAt) || (ok && (rtt <= 0 || rtt > 30*time.Second)) {
 		return
 	}
 	if !ok {
-		m.high, m.low, m.highUp, m.highDown = 0, 0, 0, 0
+		m.highUp, m.highDown, m.lowUp, m.lowDown = 0, 0, 0, 0
 	}
 	seconds := now.Sub(m.sampleAt).Seconds()
+	mode := m.activeMode()
+	if seconds > 5 || mode != m.observationMode {
+		m.highUp, m.highDown, m.lowUp, m.lowDown = 0, 0, 0, 0
+	}
+	m.observationMode = mode
 	upMbps, downMbps := 0.0, 0.0
 	if seconds > 0 {
 		upMbps = float64(m.upBytes-m.sampleUp) * 8 / 1e6 / seconds
 		downMbps = float64(m.downBytes-m.sampleDown) * 8 / 1e6 / seconds
 	}
-	loaded := func(measured, rate float64) bool {
+	loaded := func(measured, rate, discoveryFloor float64) bool {
 		if rate == 0 {
-			return measured >= 1
+			return measured >= discoveryFloor
 		}
 		return measured >= rate*.6
 	}
-	upLoaded, downLoaded := loaded(upMbps, m.upRate), loaded(downMbps, m.downRate)
+	upLoaded, downLoaded := loaded(upMbps, m.effectiveRateAt(false, now), .25), loaded(downMbps, m.effectiveRateAt(true, now), 1)
 	// Mobile capacity can fall well below the configured ceiling. A sustained
 	// local backlog with real traffic is load evidence even below 60% of that
 	// old ceiling. Read atomics only: packet dequeue takes q.mu then m.mu.
-	upBacklog, downBacklog := false, false
+	upBacklog, downBacklog := m.up.pending.Load() > 0, m.down.pending.Load() > 0
 	for _, q := range m.packetQueues {
 		if q.pending.Load() >= 8 {
 			if q.down {
@@ -316,13 +400,24 @@ func (m *Manager) Observe(now time.Time, rtt time.Duration, ok bool) {
 	}
 	upPressure := upBacklog && upMbps >= .25
 	downPressure := downBacklog && downMbps >= .25
+	relayFresh := !m.relayPressureAt.IsZero() && !now.Before(m.relayPressureAt) && now.Sub(m.relayPressureAt) <= 2*time.Second
+	if relayFresh && m.relayPendingUploadBytes >= 4096 && m.relayWriteStall >= 100*time.Millisecond {
+		// A USB burst may already be accepted by the phone while its cellular
+		// write is still blocked. Retain actual recent host throughput as the
+		// load evidence; neither a zero-rate stalled write nor idle RTT invents
+		// a capacity estimate.
+		recentUp := upMbps
+		for _, o := range m.observations {
+			if now.Sub(o.at) <= 10*time.Second {
+				recentUp = math.Max(recentUp, o.upMbps)
+			}
+		}
+		upPressure = upPressure || recentUp >= .25
+	}
 	upLoaded, downLoaded = upLoaded || upPressure, downLoaded || downPressure
 	m.sampleAt = now
 	m.sampleUp = m.upBytes
 	m.sampleDown = m.downBytes
-	if ok && (rtt <= 0 || rtt > 30*time.Second) {
-		return
-	}
 	m.observations = append(m.observations, observation{now, rtt, ok, upMbps, downMbps})
 	cut := now.Add(-120 * time.Second)
 	i := 0
@@ -341,7 +436,34 @@ func (m *Manager) Observe(now time.Time, rtt time.Duration, ok bool) {
 		}
 		m.lastRTT = v
 	}
-	if !m.settings.Adaptive || m.activeMode() == Maximum || !ok {
+	autoGeneral := m.settings.Mode == Auto && m.activeMode() != Gaming
+	if autoGeneral {
+		// Learned work/video protection expires after a genuinely idle period.
+		// This releases an old evening limit before a later transfer without
+		// treating idle signal strength or RTT as a capacity measurement.
+		releaseIdle := func(rate *float64, idleSince *time.Time, ceiling, throughput float64, pressure bool) {
+			if throughput < .125 && !pressure {
+				if idleSince.IsZero() {
+					*idleSince = now
+				}
+				if now.Sub(*idleSince) >= 30*time.Second {
+					*rate = ceiling
+					if idleSince == &m.autoUpIdle {
+						m.rateGuards[1][0] = rateGuard{}
+					} else {
+						m.rateGuards[1][1] = rateGuard{}
+					}
+				}
+			} else {
+				*idleSince = time.Time{}
+			}
+		}
+		releaseIdle(&m.autoUpRate, &m.autoUpIdle, m.settings.UploadMbps, upMbps, upPressure || upBacklog)
+		releaseIdle(&m.autoDownRate, &m.autoDownIdle, m.settings.DownloadMbps, downMbps, downPressure || downBacklog)
+	}
+	// DNS service time alone must never throttle even an explicitly selected game.
+	if !adjust || !m.settings.Adaptive || m.activeMode() == Maximum || pathBaseline <= 0 || !ok {
+		m.highUp, m.highDown, m.lowUp, m.lowDown = 0, 0, 0, 0
 		return
 	}
 	baseline := []time.Duration{}
@@ -356,56 +478,77 @@ func (m *Manager) Observe(now time.Time, rtt time.Duration, ok bool) {
 	if valid > 0 {
 		base = baseline[(valid-1)/5]
 	}
+	if pathBaseline > 0 {
+		base = pathBaseline
+	}
 	target := max(20*time.Millisecond, base/4)
 	if valid < 5 {
 		return
 	}
-	if rtt > base+target && (upLoaded || downLoaded) {
-		m.high++
-		if upLoaded {
-			m.highUp++
+	m.checkRateBenefit(false, now, rtt-base)
+	m.checkRateBenefit(true, now, rtt-base)
+	count := func(high, low *int, loaded bool, throughput, rate float64) {
+		if loaded && rtt > base+target {
+			*high = min(*high+1, 3)
 		} else {
-			m.highUp = 0
+			*high = 0
 		}
-		if downLoaded {
-			m.highDown++
+		// Only raise the cap when this direction can use more throughput.
+		if rate > 0 && throughput >= rate*.75 && rtt < base+10*time.Millisecond {
+			*low = min(*low+1, 10)
 		} else {
-			m.highDown = 0
+			*low = 0
 		}
-		m.low = 0
-	} else if rtt < base+10*time.Millisecond {
-		m.low++
-		m.high = 0
-		m.highUp, m.highDown = 0, 0
-	} else {
-		m.low = 0
-		m.high = 0
-		m.highUp, m.highDown = 0, 0
 	}
-	if now.Sub(m.lastAdjustment) < 2*time.Second {
+	count(&m.highUp, &m.lowUp, upLoaded, upMbps, m.effectiveRateAt(false, now))
+	count(&m.highDown, &m.lowDown, downLoaded, downMbps, m.effectiveRateAt(true, now))
+	cooldown := 2 * time.Second
+	if pathBaseline > 0 {
+		cooldown = 750 * time.Millisecond
+	}
+	if now.Sub(m.lastAdjustment) < cooldown {
 		return
 	}
 	// Rate estimates come from actual bytes, not advertised 5G signal strength.
 	// A zero user ceiling starts unlimited; congestion discovers a working rate.
+	adjusted := false
 	if m.highUp >= 3 || m.highDown >= 3 {
 		reduce := func(current, ceiling, measured float64, down bool) float64 {
+			_, guard, _ := m.guardedRate(down)
+			if guard.suspended {
+				return current
+			}
+			if !guard.started.IsZero() {
+				guard.evidence = now
+				return current
+			}
 			pressure := upPressure
 			if down {
 				pressure = downPressure
 			}
 			if current == 0 || pressure {
+				floor := .25
+				if down {
+					floor = 1
+				}
 				// Learn from a recent window rather than one quiet transfer interval.
-				rates := []float64{measured}
+				rates := []float64{}
+				if measured >= floor {
+					rates = append(rates, measured)
+				}
 				for _, o := range m.observations {
 					if now.Sub(o.at) <= 10*time.Second {
 						v := o.upMbps
 						if down {
 							v = o.downMbps
 						}
-						if v >= 1 {
+						if v >= floor {
 							rates = append(rates, v)
 						}
 					}
+				}
+				if len(rates) == 0 {
+					return current
 				}
 				sort.Float64s(rates)
 				learned := rates[(len(rates)-1)*4/5]
@@ -419,42 +562,72 @@ func (m *Manager) Observe(now time.Time, rtt time.Duration, ok bool) {
 			if ceiling > 0 {
 				next = math.Min(ceiling, next)
 			}
+			*guard = rateGuard{started: now, evidence: now, anchor: current, delay: rtt - base}
 			return next
 		}
 		if m.highUp >= 3 {
-			m.upRate = reduce(m.upRate, m.settings.UploadMbps, upMbps, false)
+			next := reduce(m.effectiveRateAt(false, now), m.settings.UploadMbps, upMbps, false)
+			if autoGeneral {
+				m.autoUpRate = next
+			} else {
+				m.upRate = next
+			}
+			m.highUp = 0
 		}
 		if m.highDown >= 3 {
-			m.downRate = reduce(m.downRate, m.settings.DownloadMbps, downMbps, true)
+			next := reduce(m.effectiveRateAt(true, now), m.settings.DownloadMbps, downMbps, true)
+			if autoGeneral {
+				m.autoDownRate = next
+			} else {
+				m.downRate = next
+			}
+			m.highDown = 0
 		}
-		m.high = 0
-		m.highUp, m.highDown = 0, 0
-		m.lastAdjustment = now
-		// Wake blocked packet reads as soon as capacity changes.
-		for _, q := range m.packetQueues {
-			q.notify()
-		}
-	} else if m.low >= 10 {
-		increase := func(current, ceiling float64) float64 {
+		adjusted = true
+	} else if m.lowUp >= 10 || m.lowDown >= 10 {
+		increase := func(current, ceiling float64, down bool) float64 {
 			if current == 0 {
 				return ceiling
 			}
-			next := math.Min(10000, current*1.08+.1)
+			gain, step := 1.08, .1
+			if pathBaseline > 0 && m.activeMode() == Gaming {
+				gain, step = 1.025, .025
+			}
+			next := math.Min(10000, current*gain+step)
+			_, guard, _ := m.guardedRate(down)
+			if !guard.started.IsZero() && next >= guard.anchor {
+				*guard = rateGuard{}
+				return ceiling
+			}
 			if ceiling > 0 {
 				next = math.Min(ceiling, next)
 			}
 			return next
 		}
-		// Quiet recovery discards learned limits, but preserves explicit user caps.
-		if upMbps < .05 && downMbps < .05 {
-			m.upRate = m.settings.UploadMbps
-			m.downRate = m.settings.DownloadMbps
-		} else {
-			m.upRate = increase(m.upRate, m.settings.UploadMbps)
-			m.downRate = increase(m.downRate, m.settings.DownloadMbps)
+		if m.lowUp >= 10 {
+			next := increase(m.effectiveRateAt(false, now), m.settings.UploadMbps, false)
+			if autoGeneral {
+				m.autoUpRate = next
+			} else {
+				m.upRate = next
+			}
+			m.lowUp = 0
 		}
-		m.low = 0
+		if m.lowDown >= 10 {
+			next := increase(m.effectiveRateAt(true, now), m.settings.DownloadMbps, true)
+			if autoGeneral {
+				m.autoDownRate = next
+			} else {
+				m.downRate = next
+			}
+			m.lowDown = 0
+		}
+		adjusted = true
+	}
+	if adjusted {
 		m.lastAdjustment = now
+		m.up.wake()
+		m.down.wake()
 		for _, q := range m.packetQueues {
 			q.notify()
 		}
@@ -462,9 +635,11 @@ func (m *Manager) Observe(now time.Time, rtt time.Duration, ok bool) {
 
 }
 func (m *Manager) Snapshot() Snapshot {
+	return m.snapshotAt(time.Now())
+}
+func (m *Manager) snapshotAt(now time.Time) Snapshot {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	now := time.Now()
 	seconds := now.Sub(m.lastSnapshot).Seconds()
 	up, down := 0.0, 0.0
 	if seconds > 0 {
@@ -476,10 +651,43 @@ func (m *Manager) Snapshot() Snapshot {
 	m.lastSnapshot = now
 	s := Snapshot{AQM: "socket-pacing", VisibleHosts: len(m.visibleHosts), CoDelDrops: m.codelDrops.Load(), OverlimitDrops: m.overlimitDrops.Load(), PacketPending: m.packetPending.Load(), Type: "traffic", Requested: m.settings.Mode, Active: m.activeMode(), Settings: m.settings, Games: append([]string{}, m.games...), Uploaded: m.upBytes, Downloaded: m.downBytes, UploadMbps: up, DownloadMbps: down, UploadCeilingMbps: m.upRate, DownloadCeilingMbps: m.downRate, ActiveFlows: m.active, Pending: int(m.up.pending.Load() + m.down.pending.Load()), Served: m.served, Rejected: m.rejected}
 	m.sequence++
+	s.AdaptiveController = "host-bounded-v1"
+	s.UploadCeilingMbps, s.DownloadCeilingMbps = m.effectiveRateAt(false, now), m.effectiveRateAt(true, now)
+	s.AdaptiveState = "monitoring"
+	for _, down := range []bool{false, true} {
+		_, guard, _ := m.guardedRate(down)
+		if guard.suspended && s.AdaptiveState != "protecting" {
+			s.AdaptiveState = "priority-only"
+		}
+		if !guard.started.IsZero() {
+			s.AdaptiveState = "protecting"
+		}
+	}
+	if !m.settings.Adaptive || s.Active == Maximum {
+		s.AdaptiveState = "off"
+	}
 	s.SessionID, s.Sequence = m.sessionID, m.sequence
+	s.ProbeMetric = "DNS transaction"
+	s.PathMeasurementSequence = m.pathSequence
+	if !m.pathAt.IsZero() {
+		age := math.Max(0, now.Sub(m.pathAt).Seconds()*1000)
+		s.PathMeasurementAgeMs = &age
+	}
+	if m.pathMeasured && now.Sub(m.pathAt) <= 2*time.Second {
+		s.ProbeMetric = "cellular UDP path · two reflectors"
+		v := m.pathDelay
+		s.PathQueueDelayMs = &v
+		s.PathDelayLowerBound = m.pathLowerBound
+		s.PathMeasurementValid = true
+	}
+	if !m.relayPressureAt.IsZero() && !now.Before(m.relayPressureAt) && now.Sub(m.relayPressureAt) <= 2*time.Second {
+		s.RelayUploadPendingBytes = m.relayPendingUploadBytes
+		s.RelayUploadWriteStallMs = float64(m.relayWriteStall) / float64(time.Millisecond)
+	}
 	s.HostUsage, s.OtherHostBytes = m.hostUsageSnapshot(), m.otherHostBytes
 	if len(m.packetQueues) > 0 {
 		_, o, active := m.focusState(now)
+		active = active && s.Active == Gaming
 		s.GameFocusActive = active
 		s.GamePackets = m.focus.gamePackets.Load()
 		s.BackgroundPackets = m.focus.backgroundPackets.Load()
@@ -543,12 +751,23 @@ func (m *Manager) Settings() Settings { m.mu.Lock(); defer m.mu.Unlock(); return
 
 func (m *Manager) ResetMeasurements() {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.observations = nil
+	m.pathHistory = nil
+	m.pathMeasured = false
+	m.pathAt = time.Time{}
+	m.pathSequence++
+	m.pathLowerBound = false
+	m.relayPressureAt = time.Time{}
+	m.relayPendingUploadBytes, m.relayWriteStall = 0, 0
+	m.pathDelay = 0
 	m.lastRTT = 0
 	m.jitter = 0
 	m.lastSuccess = time.Time{}
 	m.resetRates()
+	m.mu.Unlock()
+	m.up.wake()
+	m.down.wake()
+	m.wakePackets()
 }
 
 func (m *Manager) wakePackets() {

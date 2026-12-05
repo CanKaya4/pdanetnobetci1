@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -40,6 +41,9 @@ type Config struct {
 type Counters struct {
 	Uploaded, Downloaded, Flows, Rejected, Failed uint64
 	Active                                        int
+	DeviceDrops                                   uint64
+	DialFailures                                  map[string]uint64 `json:",omitempty"`
+	RecentPublicFailures                          []string          `json:",omitempty"`
 }
 type measuredWriter struct {
 	writer  io.Writer
@@ -100,6 +104,9 @@ type Engine struct {
 	live                              map[*flow]struct{}
 	wg                                sync.WaitGroup
 	up, down, total, rejected, failed atomic.Uint64
+	deviceDrops                       atomic.Uint64
+	dialFailures                      map[string]uint64
+	recentPublicFailures              []string
 }
 
 func New(cfg Config) (*Engine, error) {
@@ -116,7 +123,7 @@ func New(cfg Config) (*Engine, error) {
 		return nil, errors.New("IPv4 MTU outside 576..65535")
 	}
 	if cfg.MaxFlows == 0 {
-		cfg.MaxFlows = 128
+		cfg.MaxFlows = 256
 	}
 	if cfg.MaxFlows < 1 || cfg.MaxFlows > 1024 {
 		return nil, errors.New("invalid flow limit")
@@ -144,7 +151,7 @@ func New(cfg Config) (*Engine, error) {
 	e.stack = s
 	if cfg.Traffic != nil {
 		e.upQueue = cfg.Traffic.PacketQueue(false)
-		e.downQueue = cfg.Traffic.PacketQueue(true)
+		e.downQueue = cfg.Traffic.DownloadEgress()
 		e.packetPumps.Add(2)
 		go func() {
 			defer e.packetPumps.Done()
@@ -250,7 +257,7 @@ func (e *Engine) readPacket(ctx context.Context) ([]byte, error) {
 	defer b.Release()
 	return append([]byte(nil), b.Flatten()...), nil
 }
-func (e *Engine) begin(c net.Conn, source string) *flow {
+func (e *Engine) begin(c net.Conn, id stack.TransportEndpointID, protocol byte) *flow {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.closed || len(e.live) >= e.cfg.MaxFlows {
@@ -261,7 +268,7 @@ func (e *Engine) begin(c net.Conn, source string) *flow {
 	f := &flow{local: c}
 	if e.cfg.Traffic != nil {
 		class := traffic.Bulk
-		if ip, err := netip.ParseAddr(source); err == nil {
+		if ip, err := netip.ParseAddr(id.RemoteAddress.String()); err == nil {
 			for _, prefix := range e.cfg.SharedClients {
 				if prefix.Contains(ip) {
 					class = traffic.Shared
@@ -269,7 +276,9 @@ func (e *Engine) begin(c net.Conn, source string) *flow {
 				}
 			}
 		}
-		f.schedule = e.cfg.Traffic.Flow(e.ctx, class)
+		// gVisor acts as the server here: Remote is the Windows client and
+		// Local is the original Internet destination.
+		f.schedule = e.cfg.Traffic.IPv4Flow(e.ctx, class, protocol, id.RemoteAddress.As4(), id.LocalAddress.As4(), id.RemotePort, id.LocalPort)
 	}
 	e.live[f] = struct{}{}
 	e.wg.Add(1)
@@ -293,6 +302,7 @@ func (e *Engine) dial(f *flow, mode byte, host string, port uint16) error {
 	remote, err := e.cfg.Transport.DialContext(e.ctx, mode, host, port)
 	if err != nil {
 		e.failed.Add(1)
+		e.recordDialFailure(mode, host, port, err)
 		return err
 	}
 	e.mu.Lock()
@@ -304,9 +314,68 @@ func (e *Engine) dial(f *flow, mode byte, host string, port uint16) error {
 	f.remote = remote
 	return nil
 }
+
+// Summaries omit tokens and raw errors. Only a bounded list of public IP
+// failures is retained for local diagnosis; local-network addresses are omitted.
+// The bounded keys distinguish relay failures from local-network discovery.
+func (e *Engine) recordDialFailure(mode byte, host string, port uint16, err error) {
+	protocol := "tcp"
+	if mode == 2 {
+		protocol = "udp"
+	}
+	target := "public"
+	if ip, parseErr := netip.ParseAddr(host); parseErr == nil {
+		if ip.IsMulticast() {
+			target = "multicast"
+		} else if ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() {
+			target = "local"
+		}
+	}
+	service := "other"
+	switch port {
+	case 53:
+		service = "dns"
+	case 80:
+		service = "http"
+	case 443:
+		service = "https"
+	}
+	reason := "io"
+	if errors.Is(err, context.Canceled) {
+		reason = "cancelled"
+	} else if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
+		reason = "timeout"
+	} else if strings.HasPrefix(err.Error(), "phone rejected flow") {
+		reason = "relay-rejected"
+	}
+	key := protocol + "/" + target + "/" + service + "/" + reason
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.dialFailures == nil {
+		e.dialFailures = make(map[string]uint64)
+	}
+	e.dialFailures[key]++
+	if target == "public" {
+		if ip, parseErr := netip.ParseAddr(host); parseErr == nil && ip.IsGlobalUnicast() {
+			value := protocol + "/" + net.JoinHostPort(host, fmt.Sprint(port))
+			found := false
+			for _, existing := range e.recentPublicFailures {
+				if existing == value {
+					found = true
+				}
+			}
+			if !found {
+				e.recentPublicFailures = append(e.recentPublicFailures, value)
+				if len(e.recentPublicFailures) > 8 {
+					e.recentPublicFailures = e.recentPublicFailures[1:]
+				}
+			}
+		}
+	}
+}
 func (e *Engine) HandleTCP(c adapter.TCPConn) {
 	id := c.ID()
-	f := e.begin(c, id.RemoteAddress.String())
+	f := e.begin(c, id, 6)
 	if f == nil {
 		return
 	}
@@ -327,7 +396,10 @@ func (e *Engine) HandleTCP(c adapter.TCPConn) {
 		var download io.Writer = local
 		if f.schedule != nil {
 			upload = traffic.Writer{Flow: f.schedule, Writer: remote, Unpaced: e.upQueue != nil}
-			download = traffic.Writer{Flow: f.schedule, Down: true, Writer: local, Unpaced: e.downQueue != nil}
+			// Pace before injecting into the Windows-side TCP stack. This
+			// lets relay TCP backpressure slow the sender instead of creating
+			// a queue of packets for Windows to drop and retransmit locally.
+			download = traffic.Writer{Flow: f.schedule, Down: true, Writer: local, DirectWithoutCap: true}
 		}
 		done := make(chan struct{})
 		go func() {
@@ -356,7 +428,7 @@ func (e *Engine) HandleTCP(c adapter.TCPConn) {
 }
 func (e *Engine) HandleUDP(c adapter.UDPConn) {
 	id := c.ID()
-	f := e.begin(c, id.RemoteAddress.String())
+	f := e.begin(c, id, 17)
 	if f == nil {
 		return
 	}
@@ -414,7 +486,7 @@ func (e *Engine) HandleUDP(c adapter.UDPConn) {
 				break
 			}
 			refresh()
-			if f.schedule != nil && e.downQueue == nil {
+			if f.schedule != nil && f.schedule.Paced(true) {
 				if err := f.schedule.Datagram(true, n); err != nil {
 					break
 				}
@@ -451,8 +523,13 @@ func writeAll(w io.Writer, b []byte) error {
 func (e *Engine) Counters() Counters {
 	e.mu.Lock()
 	active := len(e.live)
+	failures := make(map[string]uint64, len(e.dialFailures))
+	for key, count := range e.dialFailures {
+		failures[key] = count
+	}
+	recent := append([]string(nil), e.recentPublicFailures...)
 	e.mu.Unlock()
-	return Counters{e.up.Load(), e.down.Load(), e.total.Load(), e.rejected.Load(), e.failed.Load(), active}
+	return Counters{e.up.Load(), e.down.Load(), e.total.Load(), e.rejected.Load(), e.failed.Load(), active, e.deviceDrops.Load(), failures, recent}
 }
 func (e *Engine) Close() error {
 	e.mu.Lock()

@@ -175,13 +175,16 @@ func runIP(args []string, framed bool) error {
 	watchDone := make(chan struct{})
 	go func() {
 		defer close(watchDone)
-		watchNativeParent(ctx, os.Stdin, 5*time.Second, func(data []byte) error {
+		parentErr := watchNativeParent(ctx, os.Stdin, 5*time.Second, func(data []byte) error {
 			if _, err := decodeTrafficSettings(data); err != nil {
 				return err
 			}
 			_, err := settingsOutput.Write(append(data, byte(10)))
 			return err
 		})
+		if parentErr != nil && !errors.Is(parentErr, context.Canceled) {
+			fmt.Fprintln(os.Stderr, "IP parent monitor:", parentErr)
+		}
 		cancel()
 	}()
 	defer func() { cancel(); <-watchDone }()

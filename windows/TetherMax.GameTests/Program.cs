@@ -36,7 +36,44 @@ bool invalidJournal=false;try{new GameOptimization(fake,[null!],_=>{});}catch(IO
 Check(!GameLibrary.BackgroundAllowed(@"C:\Tools\PdaNetPC.exe")&&!GameLibrary.BackgroundAllowed(@"C:\Tools\Discord.exe")&&!GameLibrary.BackgroundAllowed(@"C:\Tools\vgc.exe"),"connectivity voice anti-cheat exclusions");
 Check(GameLibrary.Match([game],[@"C:\Other\game.exe"]).Length==0,"same name different path does not match");
 Check(GameLibrary.Match([game],[game.Path.ToUpperInvariant()]).Length==1,"full path comparison case insensitive");
-foreach(double bad in new[]{double.NaN,double.PositiveInfinity,0,11}){bool rejected=false;try{new GameFocusSettings(true,[],bad).Validate();}catch(IOException){rejected=true;}Check(rejected,"invalid traffic budget rejected");}
+var league=new ObservedGame(44,1236,@"C:\Riot Games\League of Legends\Game\League of Legends.exe");
+var launcher=new ObservedGame(45,1237,@"C:\Riot Games\League of Legends\LeagueClient.exe");
+var saved=new GameLibrary(true,[launcher.Path,@"C:\Riot Games\League of Legends\LeagueClientUx.exe",@"C:\Riot Games\League of Legends\LeagueClientUxRender.exe",game.Path]);
+var targets=saved.MatchExecutablePaths();
+Check(new GameLibrary(true,[]).AutoDetect,"automatic supported-game discovery is enabled without a manual list");
+Check(System.Text.Json.JsonSerializer.Deserialize<GameLibrary>("{\"Enabled\":true,\"Paths\":[]}")?.AutoDetect==true,"existing saved empty libraries receive automatic discovery without rewriting preferences");
+Check(new GameLibrary(true,[]).BackgroundMbps==0&&new GameFocusSettings(true,[]).BackgroundMbps==0,"default focus has no fixed background ceiling");
+Check(System.Text.Json.JsonSerializer.Deserialize<GameLibrary>("{\"Enabled\":true,\"Paths\":[]}")?.BackgroundMbps==0,"older documents without a budget keep no fixed background ceiling");
+Check(new GameFocusSettings(true,[],2,8,50)!=new GameFocusSettings(true,[],2),"explicit gaming aggregate ceiling changes the policy lease");
+var calibrated=System.Text.Json.JsonSerializer.Deserialize<GameFocusSettings>(System.Text.Json.JsonSerializer.Serialize(new GameFocusSettings(true,[],2,8,50)));
+Check(calibrated?.GameUploadMbps==8&&calibrated.GameDownloadMbps==50,"explicit gaming aggregate ceilings survive control serialization");
+Check(GameLibrary.SupportedMatchPath(league.Path)&&GameLibrary.SupportedMatchPath(@"D:\Riot Games\VALORANT\live\ShooterGame\Binaries\Win64\VALORANT-Win64-Shipping.exe"),"real Riot match path shapes are recognized");
+Check(!GameLibrary.SupportedMatchPath(launcher.Path)&&!GameLibrary.SupportedMatchPath(@"C:\Tools\FakeGame\League of Legends.exe")&&!GameLibrary.SupportedMatchPath(@"C:\Tools\VALORANT-Win64-Shipping.exe"),"launchers and misleading executable locations are not auto-prioritized");
+Check(new GameLibrary(true,[@"D:\Riot Games\VALORANT\live\VALORANT.exe"]).MatchExecutablePaths().Single()==@"D:\Riot Games\VALORANT\live\ShooterGame\Binaries\Win64\VALORANT-Win64-Shipping.exe","Valorant launcher resolves the same-install shipping executable");
+Check(saved.Paths.Length==4&&targets.SequenceEqual([league.Path,game.Path]),"saved Riot launchers point to the same-install match without changing preferences");
+Check(GameLibrary.Match([launcher,league,league with{Pid=49,Path=@"C:\Other\Game\League of Legends.exe"}],targets).SequenceEqual([new FocusProcess(league.Pid,league.Started)]),"lobby and unrelated copies cannot claim match ownership");
+Check(GameLibrary.RunningLeaguePath([launcher,league,league with{Pid=46,Path=league.Path.ToUpperInvariant()}])==league.Path,"running LoL selects its full match executable path only");
+Check(!GameLibrary.BackgroundAllowed(league.Path),"LoL is protected from background Windows process tuning");
+foreach(ObservedGame[] candidates in new ObservedGame[][]{[launcher],[league with{Started=0}],[league,league with{Path=@"C:\Other\League of Legends.exe"}]}){
+ bool rejected=false;try{GameLibrary.RunningLeaguePath(candidates);}catch(IOException){rejected=true;}Check(rejected,"running LoL requires a unique valid executable path");
+}
+foreach(double valid in new[]{0,.125,11,10000}){new GameFocusSettings(true,[],valid).Validate();Check(true,"finite zero or explicit background ceiling accepted");}
+foreach(double bad in new[]{double.NaN,double.PositiveInfinity,-1,10001}){bool rejected=false;try{new GameFocusSettings(true,[],bad).Validate();}catch(IOException){rejected=true;}Check(rejected,"invalid traffic budget rejected");}
+string originalLibraryPath=GameLibrary.FilePath;
+string isolatedFolder=Path.Combine(Path.GetTempPath(),"TetherMax-GameTests-"+Guid.NewGuid().ToString("N"));
+string isolatedPath=Path.Combine(isolatedFolder,"game-focus.json");
+try{
+ GameLibrary.FilePath=isolatedPath;
+ foreach(double budget in new[]{0,.125,100}){
+  new GameLibrary(true,[],BackgroundMbps:budget,GameUploadMbps:8,GameDownloadMbps:50).Save();
+  var restored=GameLibrary.Read();
+  Check(restored.BackgroundMbps==budget&&restored.GameUploadMbps==8&&restored.GameDownloadMbps==50,"read preserves zero and explicit ceilings without hidden .25/10 clamp");
+ }
+}finally{
+ GameLibrary.FilePath=originalLibraryPath;
+ foreach(string path in new[]{isolatedPath,isolatedPath+".previous"})if(File.Exists(path))File.Delete(path);
+ if(Directory.Exists(isolatedFolder))Directory.Delete(isolatedFolder);
+}
 Console.WriteLine($"PASS: {passed} isolated game optimization assertions; no Windows state changed.");
 
 sealed class Fake:IGameTuning {

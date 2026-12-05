@@ -28,7 +28,7 @@ func addTrafficFlags(f *flag.FlagSet) trafficFlags {
 		mode:      f.String("profile", "auto", "auto/gaming/streaming/daily/maximum"),
 		up:        f.Float64("upload-mbps", 0, "explicit measured upload ceiling; 0 leaves pacing uncalibrated"),
 		down:      f.Float64("download-mbps", 0, "delivery ceiling; does not control cellular UDP radio capacity"),
-		adaptive:  f.Bool("adaptive", false, "enable cellular DNS delay probes and adaptive pacing; consumes mobile data"),
+		adaptive:  f.Bool("adaptive", false, "enable two-reflector cellular UDP path probes and adaptive pacing; consumes mobile data"),
 		control:   f.Bool("traffic-control-stdin", false, "private live settings pipe; EOF stops only this worker"),
 		telemetry: f.Bool("traffic-telemetry", false, "emit measured JSON traffic telemetry"),
 		shared:    f.String("shared-clients", "", "explicit IPv4 source CIDRs for already forwarded shared-client traffic; no ICS configuration"),
@@ -66,6 +66,38 @@ func decodeTrafficSettings(line []byte) (traffic.Settings, error) {
 func startTrafficRuntime(parent context.Context, cancelParent context.CancelFunc, f trafficFlags, m *traffic.Manager, t bridge.Transport, input io.ReadCloser, output io.Writer) func() {
 	ctx, cancel := context.WithCancel(parent)
 	done := make(chan struct{})
+	probeDone := make(chan struct{})
+	go func() {
+		defer close(probeDone)
+		probes := [2]*bridge.PathProbe{
+			{Transport: t, Reflector: bridge.PathReflectors[0]},
+			{Transport: t, Reflector: bridge.PathReflectors[1]},
+		}
+		defer probes[0].Close()
+		defer probes[1].Close()
+		ticker := time.NewTicker(250 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				epoch := m.MeasurementEpoch()
+				if m.Settings().Adaptive {
+					results := bridge.ProbeRound(ctx, probes)
+					if ctx.Err() == nil {
+						m.ObservePaths(epoch, time.Now(), [2]traffic.PathSample{
+							{Reflector: results[0].Reflector, RTT: results[0].RTT, OK: results[0].OK, TimedOut: results[0].TimedOut},
+							{Reflector: results[1].Reflector, RTT: results[1].RTT, OK: results[1].OK, TimedOut: results[1].TimedOut},
+						})
+					}
+				} else {
+					probes[0].Close()
+					probes[1].Close()
+				}
+			}
+		}
+	}()
 	commands := make(chan []byte, 16)
 	readerDone := make(chan struct{})
 	if *f.control {
@@ -164,12 +196,18 @@ func startTrafficRuntime(parent context.Context, cancelParent context.CancelFunc
 							status, err = remote.Status()
 							if err == nil {
 								phone = status.Network
-								if strings.HasPrefix(phone, "CELLULAR ") && phone != lastNetwork {
+								identity := status.CellularIdentity()
+								if identity != lastNetwork {
 									if lastNetwork != "" {
 										m.ResetMeasurements()
 									}
-									lastNetwork = phone
+									lastNetwork = identity
 								}
+								pendingBytes, writeStall := status.RelayUploadPressure()
+								if !strings.HasPrefix(identity, "CELLULAR ") {
+									pendingBytes, writeStall = 0, 0
+								}
+								m.ObserveRelayPressure(m.MeasurementEpoch(), time.Now(), pendingBytes, writeStall)
 								if status.Revision != seen && (status.Mode != m.Settings().Mode || status.DNSProfile != m.Settings().DNSProfile) {
 									change := m.Settings()
 									change.Mode = status.Mode
@@ -187,10 +225,6 @@ func startTrafficRuntime(parent context.Context, cancelParent context.CancelFunc
 							confirmed = false
 						}
 					}
-				}
-				if m.Settings().Adaptive {
-					rtt, err := t.QueryRTT(ctx)
-					m.Observe(time.Now(), rtt, err == nil)
 				}
 				snapshot := m.Snapshot()
 				if remote != nil {
@@ -216,5 +250,6 @@ func startTrafficRuntime(parent context.Context, cancelParent context.CancelFunc
 		}
 		<-readerDone
 		<-done
+		<-probeDone
 	}
 }

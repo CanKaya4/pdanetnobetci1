@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"time"
 )
 
 // PacketDevice keeps packet boundaries; Close must unblock pending reads/writes.
@@ -15,6 +16,10 @@ type PacketDevice interface {
 	WritePacket(context.Context, []byte) error
 	Close() error
 }
+
+// ErrPacketDropped reports a single packet lost to device congestion. It must
+// not tear down the adapter or unrelated flows; TCP can retransmit the packet.
+var ErrPacketDropped = errors.New("packet dropped by congested device")
 
 // Run owns only the supplied packet device and this engine. No IP, DNS or route
 // configuration occurs here. A failed direction cancels and joins both pumps.
@@ -49,7 +54,11 @@ func (e *Engine) Run(ctx context.Context, device PacketDevice) error {
 				done <- err
 				return
 			}
-			if err = device.WritePacket(ctx, packet); err != nil {
+			if err = writeDevicePacket(ctx, device, packet); err != nil {
+				if errors.Is(err, ErrPacketDropped) {
+					e.deviceDrops.Add(1)
+					continue
+				}
 				done <- err
 				return
 			}
@@ -67,6 +76,24 @@ func (e *Engine) Run(ctx context.Context, device PacketDevice) error {
 		<-done
 	}
 	return first
+}
+
+// Wintun has no wait-for-space event. Retry a transient full ring once,
+// after a short cancellable delay; persistent backpressure remains a packet
+// loss so one stalled receiver cannot indefinitely block the whole queue.
+func writeDevicePacket(ctx context.Context, device PacketDevice, packet []byte) error {
+	err := device.WritePacket(ctx, packet)
+	if !errors.Is(err, ErrPacketDropped) {
+		return err
+	}
+	timer := time.NewTimer(time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return device.WritePacket(ctx, packet)
+	}
 }
 
 // FramedDevice is a non-privileged packet IPC channel. It cannot create adapters.

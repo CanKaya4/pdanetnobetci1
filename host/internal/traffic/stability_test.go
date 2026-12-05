@@ -11,7 +11,7 @@ func TestOutageBreaksAdaptiveCongestionEvidence(t *testing.T) {
 	sample := func(ok bool, delay time.Duration) {
 		now = now.Add(time.Second)
 		m.addBytes(false, 1100000)
-		m.Observe(now, delay, ok)
+		measuredPaths(m, now, delay, ok)
 	}
 	for range 5 {
 		sample(true, 20*time.Millisecond)
@@ -36,12 +36,12 @@ func TestAdaptiveRequiresSustainedLoadInTheSameDirection(t *testing.T) {
 	now := time.Now()
 	for range 5 {
 		now = now.Add(time.Second)
-		m.Observe(now, 20*time.Millisecond, true)
+		measuredPaths(m, now, 20*time.Millisecond, true)
 	}
 	for i := 0; i < 6; i++ {
 		now = now.Add(time.Second)
 		m.addBytes(i%2 == 0, 10000000)
-		m.Observe(now, 120*time.Millisecond, true)
+		measuredPaths(m, now, 120*time.Millisecond, true)
 	}
 	if s := m.Snapshot(); s.UploadCeilingMbps != 100 || s.DownloadCeilingMbps != 100 {
 		t.Fatalf("alternating short bursts mistaken for persistent congestion: %+v", s)
@@ -49,7 +49,7 @@ func TestAdaptiveRequiresSustainedLoadInTheSameDirection(t *testing.T) {
 	for range 3 {
 		now = now.Add(time.Second)
 		m.addBytes(true, 10000000)
-		m.Observe(now, 120*time.Millisecond, true)
+		measuredPaths(m, now, 120*time.Millisecond, true)
 	}
 	if s := m.Snapshot(); s.UploadCeilingMbps != 100 || s.DownloadCeilingMbps >= 100 {
 		t.Fatalf("sustained downlink was not isolated: %+v", s)

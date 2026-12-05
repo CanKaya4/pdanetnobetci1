@@ -10,7 +10,7 @@ namespace TetherMax;
 internal sealed class TrafficPanel : Border
 {
     sealed record ModeChoice(string Id,string Label){public override string ToString()=>Label;}
-    static readonly ModeChoice[] Modes=[new("auto","Otomatik"),new("gaming","Oyun"),new("streaming","Film / Dizi"),new("daily","Günlük"),new("maximum","Maksimum Hız")];
+    static readonly ModeChoice[] Modes=[new("auto","Otomatik"),new("gaming","Oyun"),new("streaming","Film / Dizi"),new("daily","Günlük / İş"),new("maximum","Maksimum Hız")];
     readonly ComboBox mode=new(){Width=160,Margin=new Thickness(0,0,12,8)};
     readonly TextBox upload=new(){Text="0",Width=70,Margin=new Thickness(0,0,12,8)};
     readonly TextBox download=new(){Text="0",Width=70,Margin=new Thickness(0,0,12,8)};
@@ -35,6 +35,7 @@ internal sealed class TrafficPanel : Border
     public Action? MetricsReset {get;set;}
     public Action<JsonElement>? MetricsUpdated {get;set;}
     public async Task SelectMode(string id) { if(applying)return; loading=true;try{mode.SelectedItem=Modes.First(m=>m.Id==id);}finally{loading=false;}await Apply(); }
+    public async Task EnableProtection() {if(applying)return;loading=true;try{adaptive.IsChecked=true;mode.SelectedItem=Modes[1];}finally{loading=false;}await Apply();}
     public Func<TrafficSettings,Task>? ApplySettings{get;set;}
     public TrafficPanel()
     {
@@ -44,14 +45,14 @@ internal sealed class TrafficPanel : Border
         var row=new WrapPanel();panel.Children.Add(row);
         void Field(string label,FrameworkElement control){var col=new StackPanel{Margin=new Thickness(0,0,16,8),MinWidth=135};col.Children.Add(new TextBlock{Text=label,Foreground=UiTheme.Muted,TextWrapping=TextWrapping.Wrap,MaxWidth=155,Margin=new Thickness(0,0,0,4)});col.Children.Add(control);row.Children.Add(col);}
         mode.ItemsSource=Modes;mode.SelectedIndex=0;
-        Field("Profil",mode);Field("DNS",dns);Field("Yükleme tavanı · Mbps",upload);Field("İndirme tavanı · Mbps",download);
+        Field("Profil",mode);Field("DNS",dns);Field("Genel yükleme tavanı · Mbps",upload);Field("Genel indirme tavanı · Mbps",download);
         row.Children.Add(adaptive);var apply=new Button{Content="Uygula",Padding=new Thickness(14,8,14,8),Margin=new Thickness(0,0,0,8)};row.Children.Add(apply);
-        panel.Children.Add(new TextBlock{Text="0 = sabit tavan yok. Adaptif açıkken yük ve gecikme ölçümleriyle hız ayarlanır; boşta öğrenilen sınır kaldırılır. İsterseniz üst tavan girebilirsiniz. Ölçümler mobil veri kullanır.",Foreground=UiTheme.Muted,TextWrapping=TextWrapping.Wrap,FontSize=12});
+        panel.Children.Add(new TextBlock{Text="0 = sabit hız sınırı yok. Otomatik mod oyun, görüşme ve yayın trafiğini bağlantının durumuna göre dengeler. Geçici yoğunluk sınırları tekrar tekrar düşürülmez; ölçüm eskidiğinde veya koruma süresi dolduğunda kaldırılır. Ölçümler mobil veri kullanır.",Foreground=UiTheme.Muted,TextWrapping=TextWrapping.Wrap,FontSize=12});
         var range=new ComboBox{ItemsSource=new[]{"1 dakika","5 dakika","30 dakika"},SelectedIndex=0,Width=150,HorizontalAlignment=HorizontalAlignment.Left,Margin=new Thickness(0,12,0,8)};
         range.SelectionChanged+=(_,_)=>{historyMinutes=new[]{1,5,30}[range.SelectedIndex];Draw(speed,Recent(rates));Draw(delay,Recent(delays));};panel.Children.Add(range);
         panel.Children.Add(status);panel.Children.Add(metrics);panel.Children.Add(speed);
         panel.Children.Add(new TextBlock{Text="Mavi indirme · yeşil yükleme / Mbps · seçilen zaman aralığındaki gerçek örnekler",Foreground=UiTheme.Muted,FontSize=12});
-        panel.Children.Add(delay);panel.Children.Add(new TextBlock{Text="Mavi DNS gidiş-dönüş · yeşil jitter / ms. Yanıtsız DNS oranı en az 20 örnekle gösterilir. Kuyruk yüzdelikleri TetherMax bekleme süresidir.",Foreground=UiTheme.Muted,TextWrapping=TextWrapping.Wrap,FontSize=12});
+        panel.Children.Add(delay);panel.Children.Add(new TextBlock{Text="Mavi hücresel UDP yol ölçümü · yeşil gecikme değişimi / ms. İki hedef, DNS filtresinden bağımsız ölçülür; oyun sunucusunun pingi değildir. Kuyruk yüzdelikleri TetherMax içindeki beklemedir.",Foreground=UiTheme.Muted,TextWrapping=TextWrapping.Wrap,FontSize=12});
         apply.Click+=async(_,_)=>await Apply();mode.SelectionChanged+=async(_,_)=>{if(!loading)await Apply();};dns.SelectionChanged+=async(_,_)=>{if(!loading)await Apply();};
         speed.SizeChanged+=(_,_)=>Draw(speed,Recent(rates));delay.SizeChanged+=(_,_)=>Draw(delay,Recent(delays));Reset();
     }
@@ -83,9 +84,11 @@ internal sealed class TrafficPanel : Border
         string network=data.TryGetProperty("phoneNetwork",out var n)?n.GetString()??"unavailable":"unavailable";
         if(!applying)status.Text=$"Etkin: {label} · Telefon: {network}\nHız tavanı ↑ {F(Number(data,"UploadCeilingMbps"))} / ↓ {F(Number(data,"DownloadCeilingMbps"))} Mbps (0 = tavan yok)";
         if(!applying&&active=="maximum")status.Text+=" · Adaptif azaltma kapalı";
-        metrics.Text=$"↓ {F(Number(data,"DownloadMbps"),"F3")} / ↑ {F(Number(data,"UploadMbps"),"F3")} Mbps · Akış {F(Number(data,"ActiveFlows"),"F0")} · Bekleyen {F(Number(data,"Pending"),"F0")}\n"+
-            $"Aktarılan ↓ {F(Number(data,"Downloaded"),"F0")} / ↑ {F(Number(data,"Uploaded"),"F0")} B · DNS RTT {F(Number(data,"QueryRTTMs"))} ms · Jitter {F(Number(data,"JitterMs"))} ms\n"+
-            $"DNS yanıtsız %{F(Number(data,"ProbeLossPercent"))} / {F(Number(data,"ProbeSamples"),"F0")} örnek · Kuyruk P50/P95/P99: {F(Number(data,"QueueP50Ms"))}/{F(Number(data,"QueueP95Ms"))}/{F(Number(data,"QueueP99Ms"))} ms";
+        string lowerBound=data.TryGetProperty("pathDelayLowerBound",out var bound)&&bound.ValueKind==JsonValueKind.True?"≥ ":"";
+        metrics.Text=$"↓ {F(Number(data,"DownloadMbps"),"F3")} / ↑ {F(Number(data,"UploadMbps"),"F3")} Mbps · Akış {F(Number(data,"ActiveFlows"),"F0")} · Bekleyen paket {F(Number(data,"PacketPending"),"F0")}\n"+
+            $"Aktarılan ↓ {F(Number(data,"Downloaded"),"F0")} / ↑ {F(Number(data,"Uploaded"),"F0")} B · Yol RTT {F(Number(data,"QueryRTTMs"))} ms · Jitter {F(Number(data,"JitterMs"))} ms\n"+
+            $"Yolun taban üzerindeki gecikmesi {lowerBound}{F(Number(data,"pathQueueDelayMs"))} ms · Yanıtsız tur %{F(Number(data,"ProbeLossPercent"))} / {F(Number(data,"ProbeSamples"),"F0")} örnek\n"+
+            $"Yerel kuyruk P50/P95/P99: {F(Number(data,"QueueP50Ms"))}/{F(Number(data,"QueueP95Ms"))}/{F(Number(data,"QueueP99Ms"))} ms";
         StatusChanged?.Invoke();
         if(VisualsPaused)return;
         samples.Add(DateTime.UtcNow);

@@ -8,7 +8,7 @@ public final class GamingAssistTest {
     public static void main(String[] args)throws Exception {
         GamingAssist g=new GamingAssist();long t=TimeUnit.SECONDS.toNanos(1);
         check(!g.active(t,false));check(g.active(t,true));check(g.delay(t,4096)==0);
-        g.update(t,true,1);check(g.active(t,false));check(Math.abs(g.bulkMbps(t)-.85)<.00001);
+        g.update(t,true,1);check(g.active(t,false));check(Math.abs(g.bulkMbps(t)-1)<.00001);
         check(g.delay(t,4096)==0);check(g.delay(t,4096)>0);
         check(g.delay(t,1200)==0); // Small latency-sensitive TCP cannot wait for bulk.
         g.update(t+1,true,1);check(g.delay(t+1,4096)>0); // Heartbeat grants no new burst.
@@ -27,6 +27,24 @@ public final class GamingAssistTest {
         long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(1);while(waiting.getState()!=Thread.State.TIMED_WAITING&&System.nanoTime()<deadline)Thread.sleep(1);
         check(waiting.getState()==Thread.State.TIMED_WAITING);cancel.clear();check(released.await(1,TimeUnit.SECONDS));waiting.join(1000);
         check(cancel.waits()==1&&cancel.waitedMicros()>0);
+        GamingAssist shared=new GamingAssist();long a=TimeUnit.SECONDS.toNanos(20);
+        shared.update(a,true,10);shared.updateAdaptive(a,4,8000);
+        check(Math.abs(shared.bulkMbps(a)-4)<.00001); // One absolute budget, never multiplied twice.
+        shared.updateAdaptive(a,9,8000);check(Math.abs(shared.bulkMbps(a)-9)<.00001);
+        shared.updateAdaptive(a,11,8000);check(Math.abs(shared.bulkMbps(a)-10)<.00001);
+        shared.updateAdaptive(a,9,8000);
+        shared.update(a,false,0);check(shared.bulkMbps(a)==9);
+        shared.update(a,false,3);check(shared.hostUploadMbps(a)==3);
+        check(shared.hostUploadMbps(a+TimeUnit.SECONDS.toNanos(8))==0);
+        shared.updateAdaptive(a,2,100);check(shared.bulkMbps(a+TimeUnit.MILLISECONDS.toNanos(99))==2);
+        check(shared.bulkMbps(a+TimeUnit.MILLISECONDS.toNanos(100))==0);
+        shared.updateAdaptive(a,2,100);shared.updateAdaptive(a+TimeUnit.MILLISECONDS.toNanos(50),2,50);
+        check(shared.bulkMbps(a+TimeUnit.MILLISECONDS.toNanos(100))==0); // Remaining lease cannot extend deadline.
+        shared.updateAdaptive(a,2,8000);shared.clearAdaptive();check(shared.bulkMbps(a)==0);
+        shared.updateAdaptive(a,2,8000);shared.clear();check(shared.bulkMbps(a)==0);
+        for(long invalid:new long[]{-1,0,8001}){boolean rejected=false;try{shared.updateAdaptive(a,1,invalid);}catch(IllegalArgumentException expected){rejected=true;}check(rejected);}
+        for(double invalid:new double[]{Double.NaN,Double.POSITIVE_INFINITY,-1,10001}){boolean rejected=false;try{shared.updateAdaptive(a,invalid,1000);}catch(IllegalArgumentException expected){rejected=true;}check(rejected);}
+        shared.updateAdaptive(a,0,0);check(shared.bulkMbps(a)==0);
         System.out.println("PASS "+assertions+" Android gaming lease/bulk pacing assertions; no network or device access");
     }
 }

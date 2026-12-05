@@ -7,6 +7,7 @@ public final class DnsOverHttps {
  public interface Exchange { byte[] post(String url,byte[] query)throws IOException; }
  private static final class Entry {final byte[] reply;final long until,at;Entry(byte[] r,long u,long a){reply=r;until=u;at=a;}}
  private final LinkedHashMap<String,Entry> cache=new LinkedHashMap<String,Entry>(32,0.75f,true);
+ private final LinkedHashMap<String,Integer> preferred=new LinkedHashMap<String,Integer>(16,0.75f,true);
  private final LongSupplier clock;
  public DnsOverHttps(){this(System::nanoTime);} public DnsOverHttps(LongSupplier clock){this.clock=clock;}
  public static String endpoint(String profile)throws IOException {
@@ -21,10 +22,28 @@ public final class DnsOverHttps {
   String key=profile+":"+network+":"+Base64.getEncoder().encodeToString(normalized);
   boolean probe=latencyProbe(query);
   synchronized(cache){Entry e=probe?null:cache.get(key);if(e!=null){if(clock.getAsLong()<e.until){byte[] answer=e.reply.clone();age(answer,(clock.getAsLong()-e.at)/1000000000L);answer[0]=query[0];answer[1]=query[1];return answer;}cache.remove(key);}}
-  byte[] response=exchange.post(url,query);
-  if(response==null||response.length<12||response.length>65535||response[0]!=query[0]||response[1]!=query[1]||(response[2]&128)==0||response[4]!=query[4]||response[5]!=query[5])throw new IOException("Invalid DNS-over-HTTPS response");
+  byte[] response=exchange(profile,network,url,query,exchange);
   long ttl=ttl(response);if(ttl>0&&!probe){byte[] saved=response.clone();saved[0]=saved[1]=0;synchronized(cache){cache.put(key,new Entry(saved,clock.getAsLong()+ttl*1000000000L,clock.getAsLong()));while(cache.size()>256)cache.remove(cache.keySet().iterator().next());}}
   return response;
+ }
+ private byte[] exchange(String profile,String network,String canonical,byte[] query,Exchange exchange)throws IOException {
+  // Literal HTTPS addresses avoid depending on carrier DNS to bootstrap DoH.
+  // Both Cloudflare addresses use the same unfiltered policy and retain normal
+  // platform certificate/hostname verification. Other profiles stay isolated.
+  String[] urls="cloudflare".equals(profile)?new String[]{"https://1.1.1.1/dns-query","https://1.0.0.1/dns-query"}:new String[]{canonical};
+  String route=profile+":"+network;int first;
+  synchronized(preferred){Integer saved=preferred.get(route);first=saved==null?0:saved;}
+  IOException failure=null;
+  for(int attempt=0;attempt<urls.length;attempt++){
+   int index=(first+attempt)%urls.length;
+   try{
+    byte[] response=exchange.post(urls[index],query);
+    if(response==null||response.length<12||response.length>65535||response[0]!=query[0]||response[1]!=query[1]||(response[2]&128)==0||response[4]!=query[4]||response[5]!=query[5])throw new IOException("Invalid DNS-over-HTTPS response");
+    synchronized(preferred){preferred.put(route,index);while(preferred.size()>32)preferred.remove(preferred.keySet().iterator().next());}
+    return response;
+   }catch(IOException error){if(failure!=null)error.addSuppressed(failure);failure=error;}
+  }
+  throw failure==null?new IOException("No encrypted DNS endpoint"):failure;
  }
  // The existing engine uses this exact question for live cellular delay probes.
  // Probe replies must cross HTTPS even while ordinary client DNS is cached.

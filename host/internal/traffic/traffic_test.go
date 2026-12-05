@@ -42,7 +42,7 @@ func TestModePolicyManualAndAutomatic(t *testing.T) {
 	f.Close()
 }
 func TestSettingsRejectInvalidRates(t *testing.T) {
-	for _, s := range []Settings{{Mode: "invalid"},  {Mode: Daily, UploadMbps: math.NaN()}, {Mode: Daily, DownloadMbps: -1}} {
+	for _, s := range []Settings{{Mode: "invalid"}, {Mode: Daily, UploadMbps: math.NaN()}, {Mode: Daily, DownloadMbps: -1}} {
 		if _, err := New(s); err == nil {
 			t.Fatal("invalid settings accepted", s)
 		}
@@ -138,7 +138,7 @@ func TestAdaptiveBackoffHysteresisAndIdleProtection(t *testing.T) {
 		if busy {
 			m.addBytes(false, 1100000)
 		}
-		m.Observe(now, rtt, true)
+		m.ObservePaths(m.MeasurementEpoch(), now, [2]PathSample{{"1.1.1.1", rtt, true, false}, {"8.8.8.8", rtt + 40*time.Millisecond, true, false}})
 	}
 	for range 5 {
 		sample(20*time.Millisecond, false)
@@ -157,15 +157,17 @@ func TestAdaptiveBackoffHysteresisAndIdleProtection(t *testing.T) {
 	if backed >= initial || backed < 1 {
 		t.Fatal("missing bounded congestion backoff", backed)
 	}
-	for range 9 {
-		sample(20*time.Millisecond, false)
+	for range 2 {
+		sample(20*time.Millisecond, true)
 	}
 	if m.Snapshot().UploadCeilingMbps != backed {
 		t.Fatal("recovery hysteresis missing")
 	}
-	sample(20*time.Millisecond, false)
-	if m.Snapshot().UploadCeilingMbps <= backed {
-		t.Fatal("no slow recovery")
+	for range 10 {
+		sample(20*time.Millisecond, true)
+	}
+	if s := m.Snapshot(); s.UploadCeilingMbps <= backed || s.DownloadCeilingMbps != 100 {
+		t.Fatal("no slow, directional recovery under demand", s)
 	}
 	if err := m.Configure(Settings{Mode: Maximum, UploadMbps: 10, Adaptive: true}); err != nil {
 		t.Fatal(err)

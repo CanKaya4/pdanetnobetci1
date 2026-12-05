@@ -4,8 +4,9 @@ package traffic
 
 import (
 	"errors"
-	"golang.org/x/sys/windows"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 var ipHelper = windows.NewLazySystemDLL("iphlpapi.dll")
@@ -46,20 +47,26 @@ func socketOwnerTable(v6, tcp bool) ([]byte, error) {
 }
 func collectFocusOwners(processes []FocusProcess) (*ownerSnapshot, error) {
 	result := &ownerSnapshot{Games: map[uint32]bool{}, Owners: map[ownerKey]uint32{}, Status: "Seçilen oyun çalışmıyor veya süreç doğrulanamadı"}
+	// Keep handles through the socket snapshot so a process exiting while the
+	// tables are read cannot hand its PID and priority to a replacement process.
+	handles := map[FocusProcess]windows.Handle{}
+	defer func() {
+		for _, handle := range handles {
+			windows.CloseHandle(handle)
+		}
+	}()
 	for _, p := range processes {
 		handle, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, p.PID)
 		if err != nil {
 			continue
 		}
-		var created, exited, kernel, user windows.Filetime
-		err = windows.GetProcessTimes(handle, &created, &exited, &kernel, &user)
-		windows.CloseHandle(handle)
-		actual := uint64(created.HighDateTime)<<32 | uint64(created.LowDateTime)
-		if err == nil && actual == p.Started {
-			result.Games[p.PID] = true
+		if processMatches(handle, p.Started) {
+			handles[p] = handle
+		} else {
+			windows.CloseHandle(handle)
 		}
 	}
-	if len(result.Games) == 0 {
+	if len(handles) == 0 {
 		return result, nil
 	}
 	for _, spec := range [][2]bool{{false, true}, {false, false}, {true, true}, {true, false}} {
@@ -71,6 +78,26 @@ func collectFocusOwners(processes []FocusProcess) (*ownerSnapshot, error) {
 			return nil, err
 		}
 	}
-	result.Status = "Windows TCP/UDP sahipliği doğrulandı"
+	for p, handle := range handles {
+		if processMatches(handle, p.Started) {
+			result.Games[p.PID] = true
+		}
+	}
+	if len(result.Games) > 0 {
+		result.Status = "Windows TCP/UDP sahipliği doğrulandı"
+	}
 	return result, nil
+}
+
+func processMatches(handle windows.Handle, started uint64) bool {
+	var created, exited, kernel, user windows.Filetime
+	err := windows.GetProcessTimes(handle, &created, &exited, &kernel, &user)
+	actual := uint64(created.HighDateTime)<<32 | uint64(created.LowDateTime)
+	if err != nil || actual != started {
+		return false
+	}
+	// GetProcessTimes leaves the exit time undefined for a running process.
+	var code uint32
+	const stillActive = 259
+	return windows.GetExitCodeProcess(handle, &code) == nil && code == stillActive
 }

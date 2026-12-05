@@ -25,6 +25,17 @@ public sealed record SharingState(Guid PrivateGuid,uint PrivateIndex,ulong Priva
 // The existing protected intent, watcher and SYSTEM rescue also own this lease.
 public static class OwnedSharing
 {
+    public sealed record Readiness(bool PublicSource,bool PrivateNetwork,bool Gateway) {
+        public bool Ready=>PublicSource&&PrivateNetwork&&Gateway;
+        public string? Error=>!PublicSource?"Windows internet paylaşımının kaynağı TetherMax değil.":!PrivateNetwork?"Windows Wi-Fi internet paylaşımı hazır değil.":!Gateway?"Wi-Fi ağı açıldı ancak ağ geçidi henüz hazır değil.":null;
+    }
+    // An enabled radio/SSID does not prove that Windows configured Internet
+    // sharing. Inspect both ICS roles and the exact owned gateway separately.
+    public static string ReadinessScript(Plan p,SharingState s) {
+        s.Validate(p);
+        return Connections+"$pub=$m.INetSharingConfigurationForINetConnection((ByGuid ([guid]'"+p.AdapterGuid+"')));$priv=$m.INetSharingConfigurationForINetConnection((ByGuid ([guid]'"+s.PrivateGuid+"')));"+
+            "[pscustomobject]@{PublicSource=[bool]($pub.SharingEnabled -and $pub.SharingConnectionType -eq 0);PrivateNetwork=[bool]($priv.SharingEnabled -and $priv.SharingConnectionType -eq 1);Gateway=[bool](@(Get-NetIPAddress -InterfaceIndex "+s.PrivateIndex+" -AddressFamily IPv4|Where-Object {$_.IPAddress -eq '192.168.137.1' -and $_.PrefixLength -eq 24}).Count -eq 1)}|ConvertTo-Json -Compress";
+    }
     public const string Connections="$m=New-Object -ComObject HNetCfg.HNetShare; $connections=@($m.EnumEveryConnection); if(!$connections.Count -or $null -eq $connections[0]){throw 'ICS enumeration unavailable'}; "+
         "function ByGuid([guid]$guid){$found=@($connections|Where-Object {[guid]$m.NetConnectionProps($_).Guid -eq $guid});if($found.Count -ne 1){throw 'ICS interface absent or ambiguous'};return $found[0]}; ";
     public static SharingState? Read(Journal journal,Plan p)
@@ -57,6 +68,16 @@ public static class OwnedSharing
             "foreach($c in $connections){$cfg=$m.INetSharingConfigurationForINetConnection($c);if($cfg.SharingEnabled -and ([guid]$m.NetConnectionProps($c).Guid -ne [guid]'"+s.PrivateGuid+"' -or $cfg.SharingConnectionType -ne 1) -and ([guid]$m.NetConnectionProps($c).Guid -ne [guid]'"+p.AdapterGuid+"' -or $cfg.SharingConnectionType -ne 0)){throw 'ICS ownership conflict'}}; "+
             "$privateConfig=$m.INetSharingConfigurationForINetConnection($private);$publicConfig=$m.INetSharingConfigurationForINetConnection($public);if(!$publicConfig.SharingEnabled){if($privateConfig.SharingEnabled){$privateConfig.DisableSharing()};$publicConfig.EnableSharing(0)};if(!$privateConfig.SharingEnabled){$privateConfig.EnableSharing(1)}; "+
             "if(!$m.INetSharingConfigurationForINetConnection($public).SharingEnabled -or $m.INetSharingConfigurationForINetConnection($public).SharingConnectionType -ne 0 -or !$m.INetSharingConfigurationForINetConnection($private).SharingEnabled -or $m.INetSharingConfigurationForINetConnection($private).SharingConnectionType -ne 1){throw 'ICS activation not acknowledged'}";
+    }
+    // Native Mobile Hotspot normally removes its own pair. If startup had to
+    // complete a DHCP-only/orphaned pair, explicitly remove only these owned
+    // roles too. Native private addresses/DNS remain managed by Windows.
+    public static string StopPairScript(Plan p,SharingState s) {
+        s.Validate(p);
+        return Connections+
+            "foreach($c in $connections){$cfg=$m.INetSharingConfigurationForINetConnection($c);if(!$cfg.SharingEnabled){continue};$g=[guid]$m.NetConnectionProps($c).Guid;if(($g -eq [guid]'"+p.AdapterGuid+"' -and $cfg.SharingConnectionType -eq 0) -or ($g -eq [guid]'"+s.PrivateGuid+"' -and $cfg.SharingConnectionType -eq 1)){continue};throw 'Foreign ICS configuration; guard retained'};"+
+            "foreach($id in @('"+s.PrivateGuid+"','"+p.AdapterGuid+"')){foreach($c in $connections){if([guid]$m.NetConnectionProps($c).Guid -eq [guid]$id){$cfg=$m.INetSharingConfigurationForINetConnection($c);if($cfg.SharingEnabled){$cfg.DisableSharing()}}}};"+
+            "if(@($connections|Where-Object {$m.INetSharingConfigurationForINetConnection($_).SharingEnabled}).Count){throw 'ICS still enabled; guard retained'};";
     }
     public static string StopScript(Plan p,SharingState s)
     {
@@ -93,7 +114,21 @@ public static class OwnedSharing
         }
         File.Delete(journal.PathFor("sharing-disabled"));
         using var wfp=new Wfp();wfp.Sharing(p,s,true);
-        try{backend.SharingCommands((nativeManaged?"":StartScript(p,s)+";")+FirewallScript(p,s,true),true);}
+        try{
+            backend.SharingCommands((nativeManaged?"":StartScript(p,s)+";")+FirewallScript(p,s,true),true);
+            if(nativeManaged){
+                var ready=JsonSerializer.Deserialize<Readiness>(NativeBackend.PowerShell(ReadinessScript(p,s)))??throw new IOException("Windows paylaşım bilgisi alınamadı.");
+                if(!ready.Ready){
+                    // An SSID may be up in Windows' DHCP-only sharing mode.
+                    // Complete only the already journaled TetherMax pair; the
+                    // existing script rejects foreign shares before mutation.
+                    backend.SharingCommands(StartScript(p,s),true);
+                    NativeMobileHotspot.Observe(journal,p);
+                    ready=JsonSerializer.Deserialize<Readiness>(NativeBackend.PowerShell(ReadinessScript(p,s)))??throw new IOException("Windows paylaşım bilgisi alınamadı.");
+                    if(!ready.Ready)throw new IOException(ready.Error);
+                }
+            }
+        }
         catch{Stop(journal,p,backend);throw;}
         journal.WriteNew("sharing-start-"+Guid.NewGuid().ToString("N")+".json",JsonSerializer.Serialize(new{observedAt=DateTimeOffset.UtcNow,publicGuid=p.AdapterGuid,privateGuid,scope="ICS configured; TV runtime acceptance required"}));
     }
@@ -102,10 +137,22 @@ public static class OwnedSharing
         using var lease=journal.Lock();
         var s=Read(journal,p);
         if(s==null||File.Exists(journal.PathFor("sharing-disabled")))return new{type="sharing-state",configured=false};
-        if(s.NativeManaged)NativeMobileHotspot.Observe(journal,p);
+        // Verify the forwarding guard before optional WinRT/NLA observation.
+        // A transient profile lookup must not kill a healthy USB data path.
+        using var wfp=new Wfp();if(!wfp.Exists(s.ForwardV4)||!wfp.Exists(s.ForwardV6))throw new IOException("TV forwarding guard missing");
+        if(s.NativeManaged)try{NativeMobileHotspot.Observe(journal,p);}
+        catch(Exception e) when(NativeMobileHotspot.IsTransientObservation(e)) {
+            return new{type="sharing-state",clients=Array.Empty<object>(),clientsError="Windows hotspot profili yenileniyor; USB bağlantısı korunuyor.",configured=false,publicGuid=p.AdapterGuid,privateGuid=s.PrivateGuid};
+        }
         else NativeBackend.PowerShell(Connections+"$public=ByGuid ([guid]'"+p.AdapterGuid+"');$private=ByGuid ([guid]'"+s.PrivateGuid+"');"+
             "if(!$m.INetSharingConfigurationForINetConnection($public).SharingEnabled -or $m.INetSharingConfigurationForINetConnection($public).SharingConnectionType -ne 0 -or !$m.INetSharingConfigurationForINetConnection($private).SharingEnabled -or $m.INetSharingConfigurationForINetConnection($private).SharingConnectionType -ne 1){throw 'ICS source or private interface changed'}");
-        using var wfp=new Wfp();if(!wfp.Exists(s.ForwardV4)||!wfp.Exists(s.ForwardV6))throw new IOException("TV forwarding guard missing");
+        // Readiness is an observation, not permission to reset a working USB
+        // link. Missing roles/gateway are surfaced to the UI; forwarding guard
+        // verification above remains mandatory and its failure still aborts.
+        Readiness readiness;
+        try{readiness=JsonSerializer.Deserialize<Readiness>(NativeBackend.PowerShell(ReadinessScript(p,s)))??throw new IOException("Windows paylaşım bilgisi alınamadı.");}
+        catch(IOException){return new{type="sharing-state",clients=Array.Empty<object>(),clientsError="Windows internet paylaşımı doğrulanamadı; USB bağlantısı korunuyor. Hotspot'u durdurup yeniden başlatın.",configured=false,publicGuid=p.AdapterGuid,privateGuid=s.PrivateGuid};}
+        if(!readiness.Ready)return new{type="sharing-state",clients=Array.Empty<object>(),clientsError=readiness.Error,configured=false,publicGuid=p.AdapterGuid,privateGuid=s.PrivateGuid};
         object[] clients=Array.Empty<object>();string? clientsError=null;if(s.NativeManaged)try{clients=NativeMobileHotspot.Clients(journal,p,s.PrivateIndex);}catch(Exception e){clientsError=e.Message;}
         return new{type="sharing-state",clients,clientsError,configured=true,publicGuid=p.AdapterGuid,privateGuid=s.PrivateGuid,scope="ICS and forwarding guard observed; TV internet not certified"};
     }
@@ -115,7 +162,7 @@ public static class OwnedSharing
         var s=Read(journal,p);
         NativeMobileHotspot.Stop(journal,p);
         if(s==null)return;
-        backend.SharingCommands((s.NativeManaged?"":StopScript(p,s)+";")+FirewallScript(p,s,false),false);
+        backend.SharingCommands((s.NativeManaged?StopPairScript(p,s):StopScript(p,s))+";"+FirewallScript(p,s,false),false);
         using var wfp=new Wfp();wfp.Sharing(p,s,false);
         journal.WriteNew("sharing-disabled","ICS disabled before tunnel recovery");
     }
