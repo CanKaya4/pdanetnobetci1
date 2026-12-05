@@ -3,6 +3,7 @@ using System.Net.Sockets;
 using TetherMax;
 Diagnostics.OutputDirectory=Path.Combine(Path.GetTempPath(),"TetherMax-validation","connection-"+Guid.NewGuid().ToString("N"));
 if(args.SequenceEqual(new[]{"--guardian-fixture"})){await Task.Delay(600);return;}
+if(args.SequenceEqual(new[]{"--guardian-wait-fixture"})){Console.WriteLine("READY");await Console.In.ReadLineAsync();return;}
 if(args.Length==2&&args[0]=="--hotspot-reload"){
  HotspotPreferences.FilePath=args[1];var value=HotspotPreferences.Read();
  if(value?.Ssid!="Salon TV"||value.Band!=1||value.Password!="Loopback-Only-Password")throw new Exception("hotspot process reload failed");return;
@@ -64,9 +65,14 @@ try {
  SettingsFile.Write(settingsPath,updated);File.WriteAllText(settingsPath,"null");Require(SettingsFile.Read<TrafficSettings>(settingsPath)==initial,"corrupt input overwrote last-good backup");
  Require(!Directory.EnumerateFiles(Pairing.Folder,"*.tmp").Any(),"settings staging file leaked");
  Console.WriteLine("PASS flushed atomic settings and last-good fallback across interrupted/corrupt saves");
- using(var child=System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Environment.ProcessPath!){UseShellExecute=false,CreateNoWindow=true,Arguments="--guardian-fixture"})!){
-  var exited=child.WaitForExitAsync();var network=new SystemNetwork();typeof(SystemNetwork).GetField("guardian",System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Instance)!.SetValue(network,child);
-  var first=network.DisposeAsync().AsTask();var second=network.DisposeAsync().AsTask();Require(!second.IsCompleted||exited.IsCompletedSuccessfully,"concurrent disposal skipped guardian recovery wait");await Task.WhenAll(first,second);Require(exited.IsCompletedSuccessfully,"recovery wait returned before guardian exit");
+ using(var child=System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Environment.ProcessPath!){UseShellExecute=false,CreateNoWindow=true,RedirectStandardInput=true,RedirectStandardOutput=true,Arguments="--guardian-wait-fixture"})!){
+  Require(await child.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5))=="READY","guardian fixture did not start");
+  using var observer=System.Diagnostics.Process.GetProcessById(child.Id);var exited=observer.WaitForExitAsync();
+  var network=new SystemNetwork();typeof(SystemNetwork).GetField("guardian",System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Instance)!.SetValue(network,child);
+  // Hold the actual process alive until both callers are waiting. Observe it
+  // through a separate handle: SystemNetwork owns and disposes its guardian.
+  var first=network.DisposeAsync().AsTask();var second=network.DisposeAsync().AsTask();Require(!first.IsCompleted&&!second.IsCompleted&&!observer.HasExited,"concurrent disposal skipped guardian recovery wait");
+  await child.StandardInput.WriteLineAsync("EXIT");await Task.WhenAll(first,second);Require(observer.HasExited,"recovery wait returned before guardian exit");await exited;
  }Console.WriteLine("PASS concurrent network disposal shares the guardian recovery completion; no network helper started");
 
  Require(SessionLifecycle.ShouldStopHotspot(false,true,false,false),"first automatic cleanup was skipped");
