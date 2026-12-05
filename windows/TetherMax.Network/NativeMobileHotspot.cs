@@ -3,8 +3,8 @@ using Windows.Networking.Connectivity;
 using Windows.Networking.NetworkOperators;
 namespace TetherMax.Network;
 
-// Mobile Hotspot owns the radio and normally NAT/DHCP. OwnedSharing preserves a
-// valid pair and can complete only its journaled DHCP-only/orphaned pair.
+// Mobile Hotspot owns NAT/DHCP. Never call legacy EnableSharing over its live
+// provider; validate the exact source manager and owned private gateway instead.
 // Its durable intent is recovered by the same guardian as the Wintun source.
 public static class NativeMobileHotspot {
  sealed class SourceUnavailableException : IOException {
@@ -83,6 +83,16 @@ public static class NativeMobileHotspot {
  public static void Observe(Journal j,Plan p) {
   var o=Read(j,p)??throw new IOException("Hotspot ownership missing");var m=Manager(p);Match(m,o);
   if(m.TetheringOperationalState!=TetheringOperationalState.On)throw new IOException("Windows hotspot kapandı.");
+ }
+ public static string PrivateReadinessScript(SharingState s)=>
+  "$a=@(Get-NetAdapter -IncludeHidden|Where-Object {[guid]$_.InterfaceGuid -eq [guid]'"+s.PrivateGuid+"'});"+
+  "[pscustomobject]@{PrivateNetwork=[bool]($a.Count -eq 1 -and $a[0].ifIndex -eq "+s.PrivateIndex+" -and $a[0].Status -eq 'Up' -and $a[0].InterfaceDescription -like '*Wi-Fi Direct*');Gateway=[bool](@(Get-NetIPAddress -InterfaceIndex "+s.PrivateIndex+" -AddressFamily IPv4|Where-Object {$_.IPAddress -eq '192.168.137.1' -and $_.PrefixLength -eq 24}).Count -eq 1)}|ConvertTo-Json -Compress";
+ sealed record PrivateReadiness(bool PrivateNetwork,bool Gateway);
+ public static OwnedSharing.Readiness Readiness(Journal j,Plan p,SharingState s) {
+  s.Validate(p);if(!s.NativeManaged)throw new IOException("Native hotspot ownership required");
+  Observe(j,p); // Exact owned source profile + SSID/band + operational state.
+  var privateState=JsonSerializer.Deserialize<PrivateReadiness>(NativeBackend.PowerShell(PrivateReadinessScript(s)))??throw new IOException("Wi-Fi ağ geçidi bilgisi alınamadı.");
+  return new(true,privateState.PrivateNetwork,privateState.Gateway);
  }
  public static object[] Clients(Journal j,Plan p,uint index){
   var o=Read(j,p)??throw new IOException("Hotspot ownership missing");var m=Manager(p);Match(m,o);

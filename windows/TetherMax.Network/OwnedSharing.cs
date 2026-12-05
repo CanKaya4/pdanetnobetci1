@@ -116,18 +116,11 @@ public static class OwnedSharing
         using var wfp=new Wfp();wfp.Sharing(p,s,true);
         try{
             backend.SharingCommands((nativeManaged?"":StartScript(p,s)+";")+FirewallScript(p,s,true),true);
-            if(nativeManaged){
-                var ready=JsonSerializer.Deserialize<Readiness>(NativeBackend.PowerShell(ReadinessScript(p,s)))??throw new IOException("Windows paylaşım bilgisi alınamadı.");
-                if(!ready.Ready){
-                    // An SSID may be up in Windows' DHCP-only sharing mode.
-                    // Complete only the already journaled TetherMax pair; the
-                    // existing script rejects foreign shares before mutation.
-                    backend.SharingCommands(StartScript(p,s),true);
-                    NativeMobileHotspot.Observe(journal,p);
-                    ready=JsonSerializer.Deserialize<Readiness>(NativeBackend.PowerShell(ReadinessScript(p,s)))??throw new IOException("Windows paylaşım bilgisi alınamadı.");
-                    if(!ready.Ready)throw new IOException(ready.Error);
-                }
-            }
+            // Native Mobile Hotspot owns its sharing provider. Legacy COM ICS
+            // does not reliably report that provider and EnableSharing over it
+            // can fail with EVENT_E_ALL_SUBSCRIBERS_FAILED (0x80040201).
+            // Its source is instead verified through the exact WinRT manager.
+            if(nativeManaged)NativeMobileHotspot.Observe(journal,p);
         }
         catch{Stop(journal,p,backend);throw;}
         journal.WriteNew("sharing-start-"+Guid.NewGuid().ToString("N")+".json",JsonSerializer.Serialize(new{observedAt=DateTimeOffset.UtcNow,publicGuid=p.AdapterGuid,privateGuid,scope="ICS configured; TV runtime acceptance required"}));
@@ -150,7 +143,7 @@ public static class OwnedSharing
         // link. Missing roles/gateway are surfaced to the UI; forwarding guard
         // verification above remains mandatory and its failure still aborts.
         Readiness readiness;
-        try{readiness=JsonSerializer.Deserialize<Readiness>(NativeBackend.PowerShell(ReadinessScript(p,s)))??throw new IOException("Windows paylaşım bilgisi alınamadı.");}
+        try{readiness=s.NativeManaged?NativeMobileHotspot.Readiness(journal,p,s):JsonSerializer.Deserialize<Readiness>(NativeBackend.PowerShell(ReadinessScript(p,s)))??throw new IOException("Windows paylaşım bilgisi alınamadı.");}
         catch(IOException){return new{type="sharing-state",clients=Array.Empty<object>(),clientsError="Windows internet paylaşımı doğrulanamadı; USB bağlantısı korunuyor. Hotspot'u durdurup yeniden başlatın.",configured=false,publicGuid=p.AdapterGuid,privateGuid=s.PrivateGuid};}
         if(!readiness.Ready)return new{type="sharing-state",clients=Array.Empty<object>(),clientsError=readiness.Error,configured=false,publicGuid=p.AdapterGuid,privateGuid=s.PrivateGuid};
         object[] clients=Array.Empty<object>();string? clientsError=null;if(s.NativeManaged)try{clients=NativeMobileHotspot.Clients(journal,p,s.PrivateIndex);}catch(Exception e){clientsError=e.Message;}

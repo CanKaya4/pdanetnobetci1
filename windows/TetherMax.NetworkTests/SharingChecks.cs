@@ -51,6 +51,10 @@ function Set-DnsClientServerAddress {param($InterfaceIndex,$ServerAddresses,[swi
         var wrongRole=System.Text.Json.JsonSerializer.Deserialize<OwnedSharing.Readiness>(NativeBackend.PowerShell(fixture+start+";$private.SharingConnectionType=0;"+readiness))!;
         if(wrongRole.Ready||wrongRole.PrivateNetwork)throw new Exception("Wrong private ICS role was accepted");
         Console.WriteLine("PASS sharing readiness observes exact public/private ICS roles and gateway; radio alone cannot certify Internet; mocked COM only");
+        string nativeReadiness=NativeMobileHotspot.PrivateReadinessScript(s);
+        using(var nativeReady=System.Text.Json.JsonDocument.Parse(NativeBackend.PowerShell(fixture+nativeReadiness))){if(!nativeReady.RootElement.GetProperty("PrivateNetwork").GetBoolean()||!nativeReady.RootElement.GetProperty("Gateway").GetBoolean())throw new Exception("Native owned gateway not recognized independently of legacy COM sharing roles");}
+        using(var nativeNotReady=System.Text.Json.JsonDocument.Parse(NativeBackend.PowerShell(fixture+"$script:addresses.Clear();"+nativeReadiness))){if(nativeNotReady.RootElement.GetProperty("Gateway").GetBoolean())throw new Exception("Native gateway absence was not detected");}
+        Console.WriteLine("PASS native private adapter/gateway checks do not adopt or mutate legacy COM ICS roles; mocked commands only");
         string stopPair=OwnedSharing.StopPairScript(p,s);
         NativeBackend.PowerShell(fixture+start+";$script:events.Clear();"+stopPair+stopPair+"if(($script:events -join ',') -ne 'disable1,disable0'){throw 'Native completed ICS pair cleanup changed addresses or repeated mutation'}");
         NativeBackend.PowerShell(fixture+start+";$foreign.SharingEnabled=$true;$foreign.SharingConnectionType=0;$script:events.Clear();try{"+stopPair+"throw 'Foreign share accepted'}catch{if($_.Exception.Message -notlike '*Foreign ICS configuration*'){throw}};if($script:events.Count){throw 'Native pair cleanup changed foreign sharing'}");

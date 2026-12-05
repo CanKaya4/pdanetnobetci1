@@ -34,11 +34,14 @@ Her bilgisayarla telefonun ilk güven eşleştirmesi ayrıdır.
 ## DNS ve paylaşım
 
 Wi-Fi yayını açılmış olması internet paylaşımının hazır olduğu sayılmaz.
-Tam TetherMax public/private ICS çifti ve özel ağ geçidi ayrıca denetlenir.
-Başlangıçta yalnız DHCP/eksik paylaşım kalmışsa, başka paylaşım bulunmadığı
-doğrulanarak yalnız oturuma ait çift tamamlanır. Kapanışta bu çift kendi
-kimlikleriyle temizlenir; Windows'un özel adaptör IP/DNS ayarları sahiplenilmez.
-İzleme, eksik paylaşımı kullanıcıya bildirir ve çalışan USB'yi sıfırlamaz;
+Native Mobile Hotspot'ta tam eşleşen WinRT kaynak profili, SSID/bant, işletim
+durumu, özel adaptör ve ağ geçidi denetlenir. Eski COM ICS API'si native
+sağlayıcının rollerini güvenilir biçimde bildirmediğinden açık native ağa
+`EnableSharing` çağrısı yapılmaz. İlk fiziksel RC21 denemesinde bu karışım
+`0x80040201` Windows olay abonesi hatası verdi; bu yol kaldırıldı. Eski ICS
+sağlayıcısında public/private rollerin doğrulaması ayrıca korunur.
+Kapanışta yalnız oturuma ait roller temizlenir; Windows'un native özel adaptör
+IP/DNS ayarları sahiplenilmez. İzleme, eksik paylaşımı kullanıcıya bildirir ve çalışan USB'yi sıfırlamaz;
 güvenlik filtresi kaybı mevcut güvenli durdurma davranışını korur.
 
 Yeni kurulumda filtresiz Cloudflare profili varsayılandır; kayıtlı DNS

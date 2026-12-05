@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Reflection;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -65,7 +66,7 @@ internal sealed partial class Dashboard : Window
         smartNetwork=new SmartNetworkPanel(preview);
         smartNetwork.Warning+=message=>{Note(message);tray?.ShowBalloonTip(6000,"DataShield",message,System.Windows.Forms.ToolTipIcon.Warning);};
         InitializeComponent(); workspaceNavigation=new NativeNavigation(Navigation,WorkspaceTabs,SectionTabs,BackControl,PreferencesControl,WorkspaceTitle,WorkspaceSubtitle);PreviewKeyDown+=(_,e)=>{if(workspaceNavigation.HandleKey(e))e.Handled=true;};Shell.SizeChanged+=(_,_)=>BrandWord.Visibility=Shell.ActualWidth<920?Visibility.Collapsed:Visibility.Visible;CommandStatus.SetBinding(TextBlock.TextProperty,new System.Windows.Data.Binding("Text"){Source=state});InitializeGameFocus(preview); DataContext=connection; sharing=new SharingPanel(()=>systemNetwork,trafficPanel.SelectDns,()=>trafficPanel.Settings);SharingHost.Content=sharing;
-        Title="TetherMax · RC20"; Width=1120;Height=880;MinWidth=760;MinHeight=650;
+        Title="TetherMax · "+(typeof(Dashboard).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion.Split('+')[0]??"1.0").Replace("1.0.0-rc.","RC"); Width=1120;Height=880;MinWidth=760;MinHeight=650;
         Background=UiTheme.Background;
         var panel=new StackPanel { Margin=new Thickness(30,0,30,12),MaxWidth=1440,HorizontalAlignment=HorizontalAlignment.Stretch }; HomeHost.Content=panel;
         var overview=new Grid();overview.ColumnDefinitions.Add(new ColumnDefinition());overview.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(280)});overview.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});overview.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});
@@ -164,7 +165,7 @@ internal sealed partial class Dashboard : Window
             _=CompleteExit();
         };
         Navigation.SelectionChanged+=(_,e)=>{if(e.Source!=Navigation||!UiTheme.Animate)return;if(Navigation.SelectedContent is FrameworkElement page){page.BeginAnimation(OpacityProperty,new System.Windows.Media.Animation.DoubleAnimation(0.3,1,TimeSpan.FromMilliseconds(180)));}};
-        if(!preview)Loaded+=(_,_)=>Note("RC20 · Ayar dosyası: "+SettingsPath);
+        if(!preview)Loaded+=(_,_)=>Note(Title+" · Ayar dosyası: "+SettingsPath);
     }
     internal Func<Task>? ExitCleanupForTest;
     internal void ActivateExisting(){if(closing||allowClose||Dispatcher.HasShutdownStarted)return;Show();if(WindowState==WindowState.Minimized)WindowState=WindowState.Normal;Activate();}
